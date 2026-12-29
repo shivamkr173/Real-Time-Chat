@@ -84,13 +84,25 @@ const DmMessageModel = mongoose.model('DmMessage', dmMessageSchema);
 const SettingModel = mongoose.model('Setting', settingSchema);
 const AuditLogModel = mongoose.model('AuditLog', auditLogSchema);
 
+function normalizeMongoUri(raw) {
+  const m = (raw || '').trim().match(/^(mongodb(?:\+srv)?:\/\/)([^:]+):(.*)@([^@\/]+)(\/.*)?$/);
+  if (!m) return (raw || '').trim();
+  const [, proto, user, pass, host, rest = ''] = m;
+  let decodedUser = user;
+  let decodedPass = pass;
+  try { decodedUser = decodeURIComponent(user); } catch {}
+  try { decodedPass = decodeURIComponent(pass); } catch {}
+  return `${proto}${encodeURIComponent(decodedUser)}:${encodeURIComponent(decodedPass)}@${host}${rest}`;
+}
+
 async function initDb() {
-  const uri = process.env.MONGODB_URI;
-  if (!uri) {
+  const rawUri = process.env.KRCC_ATLAS_URI || process.env.KRCC_MONGODB_URI || process.env.MONGODB_URI;
+  if (!rawUri) {
     console.log('ℹ️  MONGODB_URI not set — using local JSON store fallback.');
     store.getDb();
     return false;
   }
+  const uri = normalizeMongoUri(rawUri);
 
   try {
     await mongoose.connect(uri, { serverSelectionTimeoutMS: 8000 });
@@ -175,7 +187,7 @@ async function createUser(userObj) {
 
 async function updateUser(username, patch) {
   if (mongoConnected) {
-    return UserModel.findOneAndUpdate({ username }, { $set: patch }, { new: true }).lean();
+    return UserModel.findOneAndUpdate({ username }, { $set: patch }, { returnDocument: 'after' }).lean();
   }
   const db = store.getDb();
   if (!db.users[username]) return null;

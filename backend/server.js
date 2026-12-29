@@ -243,6 +243,7 @@ app.get('/health', (req, res) => {
     service: 'KRCC Chat Server',
     database: db.isMongoConnected() ? 'MongoDB Atlas' : 'Local JSON Fallback',
     emailConfigured: mailer.isMailConfigured(),
+    mailProvider: mailer.getMailProvider(),
   });
 });
 

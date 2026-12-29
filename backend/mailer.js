@@ -9,12 +9,19 @@ function getMailConfig() {
   const user = process.env.SMTP_USER || '';
   const pass = process.env.SMTP_PASS || '';
   const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE === 'true' : port === 465;
+  const gasUrl = (process.env.GAS_MAIL_URL || '').trim();
+  const gasSecret = (process.env.GAS_MAIL_SECRET || '').trim();
   const resendKey = process.env.RESEND_API_KEY || '';
   const brevoKey = process.env.BREVO_API_KEY || '';
   const from = process.env.EMAIL_FROM || (user ? `KRCC Chat <${user}>` : 'KRCC Chat <no-reply@krcc.app>');
   const smtpConfigured = Boolean(user && pass);
-  const configured = Boolean(resendKey || brevoKey || smtpConfigured);
-  return { host, port, user, pass, secure, from, resendKey, brevoKey, smtpConfigured, configured };
+  const configured = Boolean(gasUrl || resendKey || brevoKey || smtpConfigured);
+  const provider = gasUrl ? 'gas' : resendKey ? 'resend' : brevoKey ? 'brevo' : smtpConfigured ? 'smtp' : 'none';
+  return { host, port, user, pass, secure, from, gasUrl, gasSecret, resendKey, brevoKey, smtpConfigured, configured, provider };
+}
+
+function getMailProvider() {
+  return getMailConfig().provider;
 }
 
 function isMailConfigured() {
@@ -98,6 +105,30 @@ async function sendViaBrevo(cfg, { to, subject, html, text }) {
   return { sent: true, configured: true, provider: 'brevo', messageId: data.messageId };
 }
 
+async function sendViaGas(cfg, { to, subject, html, text }) {
+  const res = await fetch(cfg.gasUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    redirect: 'follow',
+    body: JSON.stringify({
+      secret: cfg.gasSecret || undefined,
+      to,
+      subject,
+      html,
+      text,
+      senderName: 'KRCC Chat',
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  const raw = await res.text();
+  let data = {};
+  try { data = JSON.parse(raw); } catch {}
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `Apps Script error (${res.status})`);
+  }
+  return { sent: true, configured: true, provider: 'gas' };
+}
+
 async function sendMail({ to, subject, html, text }) {
   const recipient = (to || '').trim().toLowerCase();
   if (!isRealRecipientEmail(recipient)) {
@@ -106,10 +137,13 @@ async function sendMail({ to, subject, html, text }) {
 
   const cfg = getMailConfig();
   if (!cfg.configured) {
-    return { sent: false, configured: false, error: 'Email provider (SMTP/Resend/Brevo) is not configured on server.' };
+    return { sent: false, configured: false, error: 'Email provider (Apps Script/Brevo/Resend/SMTP) is not configured on server.' };
   }
 
   try {
+    if (cfg.gasUrl) {
+      return await sendViaGas(cfg, { to: recipient, subject, html, text });
+    }
     if (cfg.resendKey) {
       return await sendViaResend(cfg, { to: recipient, subject, html, text });
     }
@@ -182,6 +216,7 @@ async function sendPasswordChangedAlert(to, name, username) {
 }
 
 module.exports = {
+  getMailProvider,
   isMailConfigured,
   isRealRecipientEmail,
   sendVerificationOtp,

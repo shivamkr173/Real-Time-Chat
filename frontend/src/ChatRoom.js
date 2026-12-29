@@ -4,6 +4,13 @@ import { apiFetch } from './api';
 import { deriveSharedKey, deriveRoomKey, encryptText, decryptText, getLocalPrivateKeys } from './crypto';
 import PostsPanel from './PostsPanel';
 import { useGroupWebRTC, GroupCallOverlay } from './GroupCall';
+import {
+  MessageContextMenu,
+  MessageInfoModal,
+  ForwardModal,
+  DeleteMessageModal,
+  CallsHistoryTab,
+} from './MessageMenu';
 import './Chat.css';
 
 // ─────────────────────────────────────────────
@@ -147,8 +154,21 @@ function compressImageToDataUrl(file, maxDim = 1280, quality = 0.78) {
   });
 }
 
-function Message({ msg, isOwn, showAvatar, onPreviewImage }) {
+function Message({
+  msg,
+  isOwn,
+  showAvatar,
+  myUsername,
+  onPreviewImage,
+  onOpenMenu,
+  onJumpToMsg,
+  selectMode,
+  selected,
+  onToggleSelect,
+  highlighted,
+}) {
   const audioRef = useRef(null);
+  const lpTimer = useRef(null);
   const [playing, setPlaying] = useState(false);
   const [dur, setDur]         = useState(0);
   const [prog, setProg]       = useState(0);
@@ -163,81 +183,186 @@ function Message({ msg, isOwn, showAvatar, onPreviewImage }) {
     );
   }
 
-  const isImage = isLikelyImage(msg.fileType, msg.fileName);
-  const isAudio = msg.isVoice || msg.fileType?.startsWith('audio/');
+  const isDeleted = Boolean(msg.deletedForAll);
+  const isStarred = (msg.starredBy || []).includes(myUsername);
+  const isPinned = Boolean(msg.pinned);
+  const isRead = isOwn && (msg.readBy || []).some((u) => u !== myUsername);
+  const isImage = !isDeleted && isLikelyImage(msg.fileType, msg.fileName);
+  const isAudio = !isDeleted && (msg.isVoice || msg.fileType?.startsWith('audio/'));
+
+  const openMenuAt = (x, y) => {
+    if (selectMode) return;
+    if (onOpenMenu) onOpenMenu(msg, x, y);
+  };
+
+  const handleTouchStart = (e) => {
+    if (selectMode) return;
+    const t = e.touches?.[0];
+    if (!t) return;
+    const tx = t.clientX;
+    const ty = t.clientY;
+    lpTimer.current = setTimeout(() => {
+      openMenuAt(tx, ty);
+    }, 480);
+  };
+  const cancelLp = () => {
+    if (lpTimer.current) {
+      clearTimeout(lpTimer.current);
+      lpTimer.current = null;
+    }
+  };
 
   return (
-    <div className={`msg-row ${isOwn?'own':'other'}`}>
-      {!isOwn && showAvatar ? <Avatar name={msg.sender} /> : !isOwn && <div style={{width:36}} />}
+    <div
+      id={msg.id ? `msg-${msg.id}` : undefined}
+      className={`msg-row ${isOwn ? 'own' : 'other'} ${selected ? 'selected' : ''} ${highlighted ? 'flash-highlight' : ''}`}
+      onClick={() => { if (selectMode && onToggleSelect) onToggleSelect(msg.id); }}
+    >
+      {selectMode && (
+        <button
+          type="button"
+          className={`msg-select-check ${selected ? 'checked' : ''}`}
+          onClick={(e) => { e.stopPropagation(); if (onToggleSelect) onToggleSelect(msg.id); }}
+        >
+          {selected ? '✓' : ''}
+        </button>
+      )}
+      {!isOwn && showAvatar ? <Avatar name={msg.sender} /> : !isOwn && <div style={{ width: 36 }} />}
       <div className="msg-bubble-wrap">
         {!isOwn && showAvatar && (
-          <span className="msg-sender" style={{color:getColor(msg.sender)}}>{msg.sender}</span>
+          <span className="msg-sender" style={{ color: getColor(msg.sender) }}>{msg.sender}</span>
         )}
-        <div className={`msg-bubble ${isOwn?'bubble-own':'bubble-other'} ${msg.encrypted ? 'bubble-e2ee' : ''}`}>
-          {isAudio && msg.file && (
-            <div className="voice-msg">
-              <button className="voice-play" onClick={() => { if(!audioRef.current)return; if(playing){audioRef.current.pause();setPlaying(false);}else{audioRef.current.play();setPlaying(true);} }}>
-                {playing ? '❚❚' : '▶'}
-              </button>
-              <div className="voice-waveform">
-                {Array.from({length:26},(_,i) => <div key={i} className="voice-bar" style={{height:4+Math.abs(Math.sin(i*0.9))*10+'px', opacity:prog>(i/26)?1:0.3}} />)}
+        <div
+          className={`msg-bubble ${isOwn ? 'bubble-own' : 'bubble-other'} ${msg.encrypted ? 'bubble-e2ee' : ''}`}
+          onContextMenu={(e) => {
+            if (selectMode) return;
+            e.preventDefault();
+            openMenuAt(e.clientX, e.clientY);
+          }}
+          onTouchStart={handleTouchStart}
+          onTouchEnd={cancelLp}
+          onTouchMove={cancelLp}
+          onTouchCancel={cancelLp}
+        >
+          {!selectMode && (
+            <button
+              type="button"
+              className="msg-menu-btn"
+              title="Message options"
+              onClick={(e) => {
+                e.stopPropagation();
+                const r = e.currentTarget.getBoundingClientRect();
+                openMenuAt(r.left, r.bottom + 4);
+              }}
+            >
+              ⌄
+            </button>
+          )}
+
+          {!isDeleted && msg.forwarded && (
+            <div className="msg-fwd-tag">↪ Forwarded</div>
+          )}
+
+          {!isDeleted && msg.replyTo && (
+            <div
+              className="msg-reply-quote"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (onJumpToMsg && msg.replyTo.id) onJumpToMsg(msg.replyTo.id);
+              }}
+            >
+              <div className="msg-reply-sender">@{msg.replyTo.sender}</div>
+              <div className="msg-reply-snippet">
+                {msg.replyTo.snippet || (msg.replyTo.fileName ? `📎 ${msg.replyTo.fileName}` : 'Message')}
               </div>
-              <span className="voice-dur">{fmtDuration(dur)}</span>
-              <audio ref={audioRef} src={msg.file}
-                onEnded={()=>{setPlaying(false);setProg(0);}}
-                onTimeUpdate={()=>{ if(audioRef.current){setDur(Math.round(audioRef.current.duration)||0);setProg(audioRef.current.currentTime/(audioRef.current.duration||1));}}}
-                onLoadedMetadata={()=>{ if(audioRef.current) setDur(Math.round(audioRef.current.duration)||0);}}
-              />
             </div>
           )}
-          {isImage && msg.file && !imgFailed && (
-            <img
-              className="msg-image"
-              src={msg.file}
-              alt={msg.fileName || 'photo'}
-              loading="lazy"
-              decoding="async"
-              onError={() => setImgFailed(true)}
-              onClick={() => onPreviewImage && onPreviewImage({ src: msg.file, name: msg.fileName || 'photo.jpg' })}
-            />
-          )}
-          {isImage && (!msg.file || imgFailed) && !msg.text && (
-            <div className="msg-file" style={{ opacity: 0.8 }}>
-              <div className="msg-file-icon">🖼️</div>
-              <div className="msg-file-info">
-                <span className="msg-file-name">Photo unavailable</span>
-                <span className="msg-file-size">{imgFailed ? 'Format not supported on this device' : 'Encrypted with an older key'}</span>
-              </div>
-            </div>
-          )}
-          {msg.file && !isImage && !isAudio && (
-            <a className="msg-file" href={msg.file} download={msg.fileName} target="_blank" rel="noreferrer">
-              <div className="msg-file-icon">📄</div>
-              <div className="msg-file-info">
-                <span className="msg-file-name">{msg.fileName}</span>
-                {msg.fileSize && <span className="msg-file-size">{fmtSize(msg.fileSize)}</span>}
-              </div>
-              <span>⬇</span>
-            </a>
-          )}
-          {msg.text && <span className="msg-text">{msg.text}</span>}
-          {showCipher && msg.ciphertext && (
-            <div className="cipher-preview">
-              <div><strong>IV:</strong> {msg.iv}</div>
-              <div><strong>Ciphertext:</strong> {msg.ciphertext.slice(0, 64)}...</div>
-            </div>
+
+          {isDeleted ? (
+            <span className="msg-deleted-text">🚫 This message was deleted</span>
+          ) : (
+            <>
+              {isAudio && msg.file && (
+                <div className="voice-msg">
+                  <button className="voice-play" onClick={() => { if (!audioRef.current) return; if (playing) { audioRef.current.pause(); setPlaying(false); } else { audioRef.current.play(); setPlaying(true); } }}>
+                    {playing ? '❚❚' : '▶'}
+                  </button>
+                  <div className="voice-waveform">
+                    {Array.from({ length: 26 }, (_, i) => <div key={i} className="voice-bar" style={{ height: 4 + Math.abs(Math.sin(i * 0.9)) * 10 + 'px', opacity: prog > (i / 26) ? 1 : 0.3 }} />)}
+                  </div>
+                  <span className="voice-dur">{fmtDuration(dur)}</span>
+                  <audio ref={audioRef} src={msg.file}
+                    onEnded={() => { setPlaying(false); setProg(0); }}
+                    onTimeUpdate={() => { if (audioRef.current) { setDur(Math.round(audioRef.current.duration) || 0); setProg(audioRef.current.currentTime / (audioRef.current.duration || 1)); } }}
+                    onLoadedMetadata={() => { if (audioRef.current) setDur(Math.round(audioRef.current.duration) || 0); }}
+                  />
+                </div>
+              )}
+              {isImage && msg.file && !imgFailed && (
+                <img
+                  className="msg-image"
+                  src={msg.file}
+                  alt={msg.fileName || 'photo'}
+                  loading="lazy"
+                  decoding="async"
+                  onError={() => setImgFailed(true)}
+                  onClick={() => {
+                    if (selectMode) return;
+                    if (onPreviewImage) onPreviewImage({ src: msg.file, name: msg.fileName || 'photo.jpg' });
+                  }}
+                />
+              )}
+              {isImage && (!msg.file || imgFailed) && !msg.text && (
+                <div className="msg-file" style={{ opacity: 0.8 }}>
+                  <div className="msg-file-icon">🖼️</div>
+                  <div className="msg-file-info">
+                    <span className="msg-file-name">Photo unavailable</span>
+                    <span className="msg-file-size">{imgFailed ? 'Format not supported on this device' : 'Encrypted with an older key'}</span>
+                  </div>
+                </div>
+              )}
+              {msg.file && !isImage && !isAudio && (
+                <a className="msg-file" href={msg.file} download={msg.fileName} target="_blank" rel="noreferrer">
+                  <div className="msg-file-icon">📄</div>
+                  <div className="msg-file-info">
+                    <span className="msg-file-name">{msg.fileName}</span>
+                    {msg.fileSize && <span className="msg-file-size">{fmtSize(msg.fileSize)}</span>}
+                  </div>
+                  <span>⬇</span>
+                </a>
+              )}
+              {msg.text && <span className="msg-text">{msg.text}</span>}
+              {showCipher && msg.ciphertext && (
+                <div className="cipher-preview">
+                  <div><strong>IV:</strong> {msg.iv}</div>
+                  <div><strong>Ciphertext:</strong> {msg.ciphertext.slice(0, 64)}...</div>
+                </div>
+              )}
+            </>
           )}
           <div className="msg-meta-row">
-            {msg.encrypted && (
+            {isPinned && !isDeleted && <span className="msg-flag" title="Pinned">📌</span>}
+            {isStarred && !isDeleted && <span className="msg-flag" title="Starred">⭐</span>}
+            {msg.edited && !isDeleted && <span className="msg-edited-tag">edited</span>}
+            {msg.encrypted && !isDeleted && (
               <button
                 className="e2ee-msg-badge"
-                onClick={() => setShowCipher((v) => !v)}
+                onClick={(e) => { e.stopPropagation(); setShowCipher((v) => !v); }}
                 title="End-to-End Encrypted (click to inspect ciphertext)"
               >
                 🔒 E2EE
               </button>
             )}
             <span className="msg-time">{fmtTime(msg.timestamp)}</span>
+            {isOwn && !isDeleted && (
+              <span
+                className="msg-flag"
+                style={{ color: isRead ? '#38bdf8' : 'inherit', fontSize: 11 }}
+                title={isRead ? 'Read' : 'Delivered'}
+              >
+                {isRead ? '✓✓' : '✓'}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -354,6 +479,17 @@ export default function ChatRoom({
   }, []);
 
   const [previewImage, setPreviewImage] = useState(null); // { src, name }
+  const [ctxMenu, setCtxMenu] = useState(null);           // { msg, x, y }
+  const [infoMsg, setInfoMsg] = useState(null);
+  const [forwardMsgs, setForwardMsgs] = useState([]);
+  const [deleteMsgs, setDeleteMsgs] = useState([]);
+  const [replyTo, setReplyTo] = useState(null);           // { id, sender, snippet, fileName }
+  const [editingMsg, setEditingMsg] = useState(null);     // msg object
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [flashMsgId, setFlashMsgId] = useState(null);
+  const [hasMoreDms, setHasMoreDms] = useState({});       // { [peer]: bool }
+  const [callLogs, setCallLogs] = useState([]);           // separate call history!
 
   const {
     callState, localVideoStream, remoteStreams, streamRev, peerMedia, peerStatus,
@@ -510,20 +646,97 @@ export default function ChatRoom({
           return { ...prev, [peer]: [...existing, decrypted] };
         });
         const cur = activeChatRef.current;
-        if (!(cur.type === 'dm' && cur.peer === peer) && d.sender !== username) {
+        if (cur.type === 'dm' && cur.peer === peer && d.sender !== username) {
+          apiFetch('/api/messages/action', {
+            method: 'POST', token,
+            body: { scope: 'dm', target: peer, msgId: d.id, action: 'read' },
+          }).catch(() => {});
+        } else if (!(cur.type === 'dm' && cur.peer === peer) && d.sender !== username) {
           setUnreadDms((prev) => ({ ...prev, [peer]: (prev[peer] || 0) + 1 }));
           showToast(`🔒 Encrypted DM from ${peer}`);
         }
       }),
+      socket.on('MESSAGE_UPDATED', async (d) => {
+        if (!d?.message?.id) return;
+        const m = d.message;
+        if (d.scope === 'dm') {
+          const peer = m.sender === username ? m.recipient : m.sender;
+          const processed = m.deletedForAll ? m : await decryptDmItem(m, peer);
+          setDmMessages((prev) => {
+            const list = prev[peer] || [];
+            if (!list.some((x) => x.id === processed.id)) return prev;
+            return { ...prev, [peer]: list.map((x) => (x.id === processed.id ? { ...x, ...processed } : x)) };
+          });
+        } else {
+          const processed = m.deletedForAll ? m : (m.encrypted ? await decryptRoomItem(m) : m);
+          setRoomMessages((prev) => prev.map((x) => (x.id === processed.id ? { ...x, ...processed } : x)));
+        }
+      }),
+      socket.on('MESSAGE_READ', (d) => {
+        if (d.scope === 'dm' && d.reader) {
+          setDmMessages((prev) => {
+            const list = prev[d.reader];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [d.reader]: list.map((m) => {
+                if (m.sender !== username) return m;
+                if (d.msgId && m.id !== d.msgId) return m;
+                const set = new Set(m.readBy || []);
+                if (set.has(d.reader)) return m;
+                set.add(d.reader);
+                return { ...m, readBy: [...set] };
+              }),
+            };
+          });
+        }
+      }),
+      socket.on('CALL_LOG_NEW', (d) => {
+        if (!d?.call?.id) return;
+        setCallLogs((prev) => [d.call, ...prev.filter((c) => c.id !== d.call.id)].slice(0, 120));
+      }),
     ];
     return () => offs.forEach((o) => o());
-  }, [room, username, decryptDmItem, decryptRoomItem, onSwitchRoom, showToast]);
+  }, [room, username, token, decryptDmItem, decryptRoomItem, onSwitchRoom, showToast]);
 
-  // Load DM history when opening a friend chat
+  // Load separate call history (independent from friend chats!)
+  const fetchCallLogs = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/calls', { token });
+      setCallLogs(res.calls || []);
+    } catch {}
+  }, [token]);
+
+  useEffect(() => {
+    fetchCallLogs();
+  }, [fetchCallLogs]);
+
+  const clearCallHistory = async () => {
+    try {
+      await apiFetch('/api/calls', { method: 'DELETE', token });
+      setCallLogs([]);
+      showToast('📞 Call history cleared — chats safe hain!');
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+
+  const deleteOneCallLog = async (callId) => {
+    try {
+      await apiFetch(`/api/calls/${encodeURIComponent(callId)}`, { method: 'DELETE', token });
+      setCallLogs((prev) => prev.filter((c) => c.id !== callId));
+    } catch {}
+  };
+
+  // Load full persistent DM history when opening a friend chat (survives unlimited logouts/logins!)
   const openDmWithFriend = async (friendObj) => {
     const peer = friendObj.username;
     setActiveChat({ type: 'dm', peer });
     setUnreadDms((prev) => ({ ...prev, [peer]: 0 }));
+    setReplyTo(null);
+    setEditingMsg(null);
+    setSelectMode(false);
+    setSelectedIds([]);
     // Always fetch latest E2EE public key for this friend so we never encrypt with a stale key
     apiFetch(`/api/users/${encodeURIComponent(peer)}/key`, { token })
       .then((kRes) => {
@@ -535,14 +748,37 @@ export default function ChatRoom({
       })
       .catch(() => {});
     try {
-      const res = await apiFetch(`/api/dm/${encodeURIComponent(peer)}`, { token });
+      const res = await apiFetch(`/api/dm/${encodeURIComponent(peer)}?limit=500`, { token });
       const decryptedList = await Promise.all((res.messages || []).map((m) => decryptDmItem(m, peer)));
       setDmMessages((prev) => ({ ...prev, [peer]: decryptedList }));
+      setHasMoreDms((prev) => ({ ...prev, [peer]: Boolean(res.hasMore) }));
+    } catch {}
+  };
+
+  const loadOlderDms = async (peer) => {
+    const list = dmMessages[peer] || [];
+    if (!list.length) return;
+    const oldestTs = list[0].timestamp;
+    try {
+      const res = await apiFetch(`/api/dm/${encodeURIComponent(peer)}?limit=500&before=${oldestTs}`, { token });
+      const older = await Promise.all((res.messages || []).map((m) => decryptDmItem(m, peer)));
+      if (older.length) {
+        setDmMessages((prev) => {
+          const cur = prev[peer] || [];
+          const existingIds = new Set(cur.map((m) => m.id));
+          return { ...prev, [peer]: [...older.filter((m) => !existingIds.has(m.id)), ...cur] };
+        });
+      }
+      setHasMoreDms((prev) => ({ ...prev, [peer]: Boolean(res.hasMore) }));
     } catch {}
   };
 
   const openRoomChat = (roomName) => {
     setActiveChat({ type: 'room', name: roomName });
+    setReplyTo(null);
+    setEditingMsg(null);
+    setSelectMode(false);
+    setSelectedIds([]);
     if (roomName !== room) {
       setRoomMessages([]);
       onSwitchRoom(roomName);
@@ -604,19 +840,282 @@ export default function ChatRoom({
     showToast(`🔓 Unlocked #${room}`);
   };
 
-  // Send text message (Room or E2EE DM)
+  const getScopeTarget = () => (
+    activeChat.type === 'dm'
+      ? { scope: 'dm', target: activeChat.peer }
+      : { scope: 'room', target: room }
+  );
+
+  const patchLocalMessage = (msgId, updater) => {
+    if (activeChat.type === 'dm') {
+      const peer = activeChat.peer;
+      setDmMessages((prev) => ({
+        ...prev,
+        [peer]: (prev[peer] || []).map((m) => (m.id === msgId ? updater(m) : m)).filter(Boolean),
+      }));
+    } else {
+      setRoomMessages((prev) => prev.map((m) => (m.id === msgId ? updater(m) : m)).filter(Boolean));
+    }
+  };
+
+  const getPeerPubKey = async (peer) => {
+    let peerPubKey = friends.find((f) => f.username === peer)?.publicKey;
+    if (!peerPubKey) {
+      try {
+        const res = await apiFetch(`/api/users/${encodeURIComponent(peer)}/key`, { token });
+        peerPubKey = res.publicKey;
+      } catch {}
+    }
+    return peerPubKey;
+  };
+
+  const jumpToMessage = (msgId) => {
+    if (!msgId) return;
+    const el = document.getElementById(`msg-${msgId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setFlashMsgId(msgId);
+      setTimeout(() => setFlashMsgId(null), 1500);
+    } else {
+      showToast('Message is further up in chat history.');
+    }
+  };
+
+  const toggleSelectMsg = (msgId) => {
+    setSelectedIds((prev) => (prev.includes(msgId) ? prev.filter((id) => id !== msgId) : [...prev, msgId]));
+  };
+
+  const handleMessageAction = async (action, msg) => {
+    const { scope, target } = getScopeTarget();
+    if (action === 'info') return setInfoMsg(msg);
+    if (action === 'reply') {
+      const snippet = (msg.text || '').slice(0, 100);
+      setEditingMsg(null);
+      setReplyTo({
+        id: msg.id,
+        sender: msg.sender,
+        snippet,
+        fileName: msg.fileName || null,
+      });
+      inputRef.current?.focus();
+      return;
+    }
+    if (action === 'copy') {
+      try {
+        await navigator.clipboard.writeText(msg.text || '');
+        showToast('📋 Copied!');
+      } catch {
+        showToast('Could not copy text.');
+      }
+      return;
+    }
+    if (action === 'forward') return setForwardMsgs([msg]);
+    if (action === 'select') {
+      setSelectMode(true);
+      setSelectedIds([msg.id]);
+      return;
+    }
+    if (action === 'edit') {
+      setReplyTo(null);
+      setEditingMsg(msg);
+      setInput(msg.text || '');
+      inputRef.current?.focus();
+      return;
+    }
+    if (action === 'delete') return setDeleteMsgs([msg]);
+
+    if (action === 'star' || action === 'unstar') {
+      const isStar = action === 'star';
+      patchLocalMessage(msg.id, (m) => {
+        const set = new Set(m.starredBy || []);
+        if (isStar) set.add(username);
+        else set.delete(username);
+        return { ...m, starredBy: [...set] };
+      });
+      apiFetch('/api/messages/action', {
+        method: 'POST', token,
+        body: { scope, target, msgId: msg.id, action },
+      }).catch(() => {});
+      showToast(isStar ? '⭐ Message starred' : 'Star removed');
+      return;
+    }
+
+    if (action === 'pin' || action === 'unpin') {
+      const isPin = action === 'pin';
+      patchLocalMessage(msg.id, (m) => ({
+        ...m,
+        pinned: isPin,
+        pinnedBy: isPin ? username : null,
+        pinnedAt: isPin ? Date.now() : null,
+      }));
+      apiFetch('/api/messages/action', {
+        method: 'POST', token,
+        body: { scope, target, msgId: msg.id, action },
+      }).catch(() => {});
+      showToast(isPin ? '📌 Message pinned' : 'Message unpinned');
+    }
+  };
+
+  const handleDeleteMe = async (msgs) => {
+    const { scope, target } = getScopeTarget();
+    const ids = new Set(msgs.map((m) => m.id));
+    if (activeChat.type === 'dm') {
+      const peer = activeChat.peer;
+      setDmMessages((prev) => ({ ...prev, [peer]: (prev[peer] || []).filter((m) => !ids.has(m.id)) }));
+    } else {
+      setRoomMessages((prev) => prev.filter((m) => !ids.has(m.id)));
+    }
+    await Promise.all(
+      msgs.map((m) => apiFetch('/api/messages/action', {
+        method: 'POST', token,
+        body: { scope, target, msgId: m.id, action: 'delete_me' },
+      }).catch(() => {}))
+    );
+    setSelectMode(false);
+    setSelectedIds([]);
+    showToast('Deleted for you');
+  };
+
+  const handleDeleteEveryone = async (msgs) => {
+    const { scope, target } = getScopeTarget();
+    for (const m of msgs) {
+      patchLocalMessage(m.id, (cur) => ({
+        ...cur, deletedForAll: true, text: '', file: null, pinned: false,
+      }));
+      await apiFetch('/api/messages/action', {
+        method: 'POST', token,
+        body: { scope, target, msgId: m.id, action: 'delete_everyone' },
+      }).catch((err) => showToast(err.message));
+    }
+    setSelectMode(false);
+    setSelectedIds([]);
+    showToast('Deleted for everyone');
+  };
+
+  const handleForwardSend = async (dest, msgs) => {
+    for (const m of msgs) {
+      const msgId = `${dest.type === 'dm' ? 'dm' : 'fwd'}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      if (dest.type === 'dm') {
+        const peerPubKey = await getPeerPubKey(dest.peer);
+        if (!keyBundle?.privateKeyJwk || !peerPubKey) {
+          showToast(`Missing E2EE key for @${dest.peer}`);
+          continue;
+        }
+        const sharedKey = await deriveSharedKey(keyBundle.privateKeyJwk, peerPubKey);
+        const encText = m.text ? await encryptText(sharedKey, m.text) : null;
+        const encFile = m.file ? await encryptText(sharedKey, m.file) : null;
+        socket.send({
+          type: 'PRIVATE_MESSAGE',
+          id: msgId,
+          recipient: dest.peer,
+          ciphertext: encText?.ciphertext || '',
+          iv: encText?.iv || '',
+          fileCiphertext: encFile?.ciphertext || null,
+          fileIv: encFile?.iv || null,
+          fileName: m.fileName || null,
+          fileType: m.fileType || null,
+          fileSize: m.fileSize || null,
+          isVoice: Boolean(m.isVoice),
+          forwarded: true,
+          senderPubKey: keyBundle.publicKeyJwk,
+          recipientPubKey: peerPubKey,
+        });
+        setDmMessages((prev) => ({
+          ...prev,
+          [dest.peer]: [...(prev[dest.peer] || []), {
+            id: msgId, sender: username, recipient: dest.peer, text: m.text || '',
+            file: m.file || null, fileName: m.fileName, fileType: m.fileType, fileSize: m.fileSize,
+            isVoice: Boolean(m.isVoice), encrypted: true, forwarded: true, timestamp: Date.now(),
+          }],
+        }));
+      } else {
+        if (dest.isPrivate) {
+          const rKey = roomPasskeys[dest.name];
+          if (!rKey) {
+            showToast(`Unlock #${dest.name} first to forward encrypted messages.`);
+            continue;
+          }
+          const encText = m.text ? await encryptText(rKey, m.text) : null;
+          const encFile = m.file ? await encryptText(rKey, m.file) : null;
+          socket.send({
+            type: 'MESSAGE', id: msgId, room: dest.name, encrypted: true,
+            ciphertext: encText?.ciphertext || null, iv: encText?.iv || null,
+            fileCiphertext: encFile?.ciphertext || null, fileIv: encFile?.iv || null,
+            fileName: m.fileName || null, fileType: m.fileType || null, fileSize: m.fileSize || null,
+            isVoice: Boolean(m.isVoice), forwarded: true,
+          });
+        } else {
+          socket.send({
+            type: 'MESSAGE', id: msgId, room: dest.name, text: m.text || '',
+            file: m.file || null, fileName: m.fileName || null, fileType: m.fileType || null,
+            fileSize: m.fileSize || null, isVoice: Boolean(m.isVoice), forwarded: true,
+          });
+        }
+      }
+    }
+    setSelectMode(false);
+    setSelectedIds([]);
+    showToast(`↪ Forwarded to ${dest.type === 'dm' ? '@' + dest.peer : '#' + dest.name}`);
+  };
+
+  // Send or Edit text message (Room or E2EE DM)
   const sendMessage = async (text = input.trim()) => {
     if (!text) return;
 
+    // Save edit if user is currently editing a message
+    if (editingMsg) {
+      const targetMsg = editingMsg;
+      const { scope, target } = getScopeTarget();
+      try {
+        if (targetMsg.encrypted) {
+          if (scope === 'dm') {
+            const peerPubKey = await getPeerPubKey(target);
+            if (!keyBundle?.privateKeyJwk || !peerPubKey) return showToast('Missing E2EE key.');
+            const sharedKey = await deriveSharedKey(keyBundle.privateKeyJwk, peerPubKey);
+            const enc = await encryptText(sharedKey, text);
+            await apiFetch('/api/messages/action', {
+              method: 'POST', token,
+              body: {
+                scope, target, msgId: targetMsg.id, action: 'edit',
+                ciphertext: enc.ciphertext, iv: enc.iv,
+                senderPubKey: keyBundle.publicKeyJwk, recipientPubKey: peerPubKey,
+              },
+            });
+            patchLocalMessage(targetMsg.id, (m) => ({
+              ...m, text, ciphertext: enc.ciphertext, iv: enc.iv, edited: true, editedAt: Date.now(),
+            }));
+          } else {
+            if (!activeRoomKey) return showToast('Unlock room first.');
+            const enc = await encryptText(activeRoomKey, text);
+            await apiFetch('/api/messages/action', {
+              method: 'POST', token,
+              body: { scope, target, msgId: targetMsg.id, action: 'edit', ciphertext: enc.ciphertext, iv: enc.iv },
+            });
+            patchLocalMessage(targetMsg.id, (m) => ({
+              ...m, text, ciphertext: enc.ciphertext, iv: enc.iv, edited: true, editedAt: Date.now(),
+            }));
+          }
+        } else {
+          await apiFetch('/api/messages/action', {
+            method: 'POST', token,
+            body: { scope, target, msgId: targetMsg.id, action: 'edit', text },
+          });
+          patchLocalMessage(targetMsg.id, (m) => ({ ...m, text, edited: true, editedAt: Date.now() }));
+        }
+        showToast('✓ Message edited');
+      } catch (err) {
+        showToast(err.message);
+      }
+      setEditingMsg(null);
+      setInput('');
+      return;
+    }
+
+    const replyPayload = replyTo ? { ...replyTo } : null;
+
     if (activeChat.type === 'dm') {
       const peer = activeChat.peer;
-      let peerPubKey = friends.find((f) => f.username === peer)?.publicKey;
-      if (!peerPubKey) {
-        try {
-          const res = await apiFetch(`/api/users/${encodeURIComponent(peer)}/key`, { token });
-          peerPubKey = res.publicKey;
-        } catch {}
-      }
+      const peerPubKey = await getPeerPubKey(peer);
       if (!keyBundle?.privateKeyJwk || !peerPubKey) {
         return alert('Recipient E2EE public key is not available yet. Ask them to log in once.');
       }
@@ -632,6 +1131,7 @@ export default function ChatRoom({
         encrypted: true,
         ciphertext: enc.ciphertext,
         iv: enc.iv,
+        replyTo: replyPayload,
         timestamp: Date.now(),
       };
       setDmMessages((prev) => ({ ...prev, [peer]: [...(prev[peer] || []), localMsg] }));
@@ -641,6 +1141,7 @@ export default function ChatRoom({
         recipient: peer,
         ciphertext: enc.ciphertext,
         iv: enc.iv,
+        replyTo: replyPayload,
         senderPubKey: keyBundle.publicKeyJwk,
         recipientPubKey: peerPubKey,
       });
@@ -649,16 +1150,17 @@ export default function ChatRoom({
       if (!activeRoomKey) return alert('Enter the room passphrase first to send encrypted messages.');
       const enc = await encryptText(activeRoomKey, text);
       const msgId = `own-${Date.now()}`;
-      setRoomMessages((p) => [...p, { id: msgId, sender: username, text, encrypted: true, ciphertext: enc.ciphertext, iv: enc.iv, timestamp: Date.now() }]);
-      socket.send({ type: 'MESSAGE', id: msgId, room, encrypted: true, ciphertext: enc.ciphertext, iv: enc.iv });
+      setRoomMessages((p) => [...p, { id: msgId, sender: username, text, encrypted: true, ciphertext: enc.ciphertext, iv: enc.iv, replyTo: replyPayload, timestamp: Date.now() }]);
+      socket.send({ type: 'MESSAGE', id: msgId, room, encrypted: true, ciphertext: enc.ciphertext, iv: enc.iv, replyTo: replyPayload });
       socket.send({ type: 'TYPING', isTyping: false });
     } else {
       const msgId = `own-${Date.now()}`;
-      setRoomMessages((p) => [...p, { id: msgId, sender: username, text, timestamp: Date.now() }]);
-      socket.send({ type: 'MESSAGE', id: msgId, text, room });
+      setRoomMessages((p) => [...p, { id: msgId, sender: username, text, replyTo: replyPayload, timestamp: Date.now() }]);
+      socket.send({ type: 'MESSAGE', id: msgId, text, room, replyTo: replyPayload });
       socket.send({ type: 'TYPING', isTyping: false });
     }
 
+    setReplyTo(null);
     setInput('');
     setShowEmoji(false);
     inputRef.current?.focus();
@@ -937,6 +1439,7 @@ export default function ChatRoom({
         if (msgTypeFilter === 'file' && (!m.file || isLikelyImage(m.fileType, m.fileName) || m.isVoice)) return false;
         if (msgTypeFilter === 'voice' && !m.isVoice) return false;
         if (msgTypeFilter === 'encrypted' && !m.encrypted) return false;
+        if (msgTypeFilter === 'starred' && !(m.starredBy || []).includes(username)) return false;
         if (msgSearch.trim()) {
           const q = msgSearch.toLowerCase();
           const inText = (m.text || '').toLowerCase().includes(q);
@@ -946,7 +1449,17 @@ export default function ChatRoom({
         }
         return true;
       });
-  }, [rawMessages, blockedWords, safeFilterOn, msgTypeFilter, msgSearch]);
+  }, [rawMessages, blockedWords, safeFilterOn, msgTypeFilter, msgSearch, username]);
+
+  const pinnedMsgs = useMemo(
+    () => rawMessages.filter((m) => m.pinned && !m.deletedForAll).sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0)),
+    [rawMessages]
+  );
+
+  const selectedMsgObjs = useMemo(() => {
+    const idSet = new Set(selectedIds);
+    return rawMessages.filter((m) => idSet.has(m.id));
+  }, [rawMessages, selectedIds]);
 
   const filteredFriends = friends.filter((f) => {
     if (friendOnlineOnly && !f.online) return false;
@@ -986,6 +1499,41 @@ export default function ChatRoom({
         onToggleCam={toggleCam}
         onSwitchCamera={switchCamera}
         onAddParticipant={addParticipant}
+      />
+
+      {ctxMenu && (
+        <MessageContextMenu
+          msg={ctxMenu.msg}
+          isOwn={ctxMenu.msg?.sender === username}
+          myUsername={username}
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          onClose={() => setCtxMenu(null)}
+          onAction={handleMessageAction}
+        />
+      )}
+
+      <MessageInfoModal
+        msg={infoMsg}
+        myUsername={username}
+        onClose={() => setInfoMsg(null)}
+      />
+
+      <ForwardModal
+        messages={forwardMsgs}
+        friends={friends}
+        rooms={roomsList}
+        onForward={handleForwardSend}
+        onClose={() => setForwardMsgs([])}
+      />
+
+      <DeleteMessageModal
+        messages={deleteMsgs}
+        myUsername={username}
+        isAdmin={currentUser.role === 'admin'}
+        onDeleteMe={handleDeleteMe}
+        onDeleteEveryone={handleDeleteEveryone}
+        onClose={() => setDeleteMsgs([])}
       />
 
       {previewImage && (
@@ -1513,6 +2061,7 @@ export default function ChatRoom({
               ['file', 'Files'],
               ['voice', 'Voice'],
               ['encrypted', '🔒 Encrypted'],
+              ['starred', '⭐ Starred'],
             ].map(([k, lbl]) => (
               <button
                 key={k}
@@ -1556,9 +2105,22 @@ export default function ChatRoom({
             <button className={`s-tab ${sidebarTab === 'friends' ? 'active' : ''}`} onClick={() => setSidebarTab('friends')}>
               Friends {totalUnreadDms + incomingReqs.length > 0 && <span className="s-badge">{totalUnreadDms + incomingReqs.length}</span>}
             </button>
+            <button className={`s-tab ${sidebarTab === 'calls' ? 'active' : ''}`} onClick={() => { setSidebarTab('calls'); fetchCallLogs(); }}>
+              Calls
+            </button>
           </div>
 
-          {sidebarTab === 'rooms' ? (
+          {sidebarTab === 'calls' ? (
+            <CallsHistoryTab
+              calls={callLogs}
+              myUsername={username}
+              friends={friends}
+              onCallBack={(target, type) => startCall(target, type)}
+              onDeleteOne={deleteOneCallLog}
+              onClearAll={clearCallHistory}
+              onOpenProfile={openUserProfile}
+            />
+          ) : sidebarTab === 'rooms' ? (
             <div className="sidebar-scroll">
               <div className="sidebar-title-row">
                 <span className="sidebar-title">Channels</span>
@@ -1689,11 +2251,38 @@ export default function ChatRoom({
 
           {activeChat.type === 'dm' && (
             <div className="e2ee-banner">
-              🔒 Messages, files &amp; voice notes with <strong>@{activeChat.peer}</strong> are End-to-End Encrypted with ECDH + AES-256-GCM. Only you and {activeChat.peer} can read them.
+              🔒 Messages, files &amp; voice notes with <strong>@{activeChat.peer}</strong> are End-to-End Encrypted and permanently saved. Call history is kept separately in the <strong>Calls</strong> tab.
+            </div>
+          )}
+
+          {pinnedMsgs.length > 0 && (
+            <div
+              className="pinned-bar"
+              onClick={() => jumpToMessage(pinnedMsgs[0].id)}
+              title="Click to jump to pinned message"
+            >
+              <span>📌</span>
+              <span className="pinned-bar-text">
+                <strong>@{pinnedMsgs[0].sender}:</strong>{' '}
+                {pinnedMsgs[0].text || pinnedMsgs[0].fileName || 'Pinned message'}
+                {pinnedMsgs.length > 1 ? ` (+${pinnedMsgs.length - 1} more)` : ''}
+              </span>
+              <button
+                className="pinned-bar-close"
+                title="Unpin"
+                onClick={(e) => { e.stopPropagation(); handleMessageAction('unpin', pinnedMsgs[0]); }}
+              >
+                ✕
+              </button>
             </div>
           )}
 
           <div className="messages-inner">
+            {activeChat.type === 'dm' && hasMoreDms[activeChat.peer] && (
+              <button className="load-older-btn" onClick={() => loadOlderDms(activeChat.peer)}>
+                ↑ Load older messages
+              </button>
+            )}
             {visibleMessages.length === 0 && (
               <div className="empty-state">
                 <div className="empty-icon">{activeChat.type === 'dm' ? '🔒' : '💬'}</div>
@@ -1703,7 +2292,22 @@ export default function ChatRoom({
             {visibleMessages.map((msg, i) => {
               const isOwn = msg.sender === username;
               const showAvatar = !isOwn && (i === 0 || visibleMessages[i - 1]?.sender !== msg.sender);
-              return <Message key={msg.id || i} msg={msg} isOwn={isOwn} showAvatar={showAvatar} onPreviewImage={setPreviewImage} />;
+              return (
+                <Message
+                  key={msg.id || i}
+                  msg={msg}
+                  isOwn={isOwn}
+                  showAvatar={showAvatar}
+                  myUsername={username}
+                  onPreviewImage={setPreviewImage}
+                  onOpenMenu={(m, x, y) => setCtxMenu({ msg: m, x, y })}
+                  onJumpToMsg={jumpToMessage}
+                  selectMode={selectMode}
+                  selected={selectedIds.includes(msg.id)}
+                  onToggleSelect={toggleSelectMsg}
+                  highlighted={flashMsgId === msg.id}
+                />
+              );
             })}
             {typingOthers.length > 0 && (
               <div className="typing-indicator">
@@ -1719,9 +2323,78 @@ export default function ChatRoom({
         )}
       </div>
 
-      {/* Footer (hidden on Posts feed) */}
-      {activeChat.type !== 'posts' && (
+      {/* Multi-select Action Bar */}
+      {activeChat.type !== 'posts' && selectMode && (
+        <div className="select-bar">
+          <span className="select-bar-count">{selectedIds.length} selected</span>
+          <div className="select-bar-actions">
+            <button
+              className="select-bar-btn"
+              disabled={!selectedMsgObjs.length}
+              onClick={async () => {
+                const txt = selectedMsgObjs.filter((m) => m.text).map((m) => `${m.sender}: ${m.text}`).join('\n');
+                if (!txt) return showToast('No text to copy.');
+                try { await navigator.clipboard.writeText(txt); showToast('📋 Copied selected!'); } catch {}
+              }}
+            >
+              Copy
+            </button>
+            <button
+              className="select-bar-btn"
+              disabled={!selectedMsgObjs.length}
+              onClick={() => setForwardMsgs(selectedMsgObjs)}
+            >
+              Forward
+            </button>
+            <button
+              className="select-bar-btn"
+              disabled={!selectedMsgObjs.length}
+              onClick={() => {
+                selectedMsgObjs.forEach((m) => handleMessageAction('star', m));
+                setSelectMode(false);
+                setSelectedIds([]);
+              }}
+            >
+              ⭐ Star
+            </button>
+            <button
+              className="select-bar-btn danger"
+              disabled={!selectedMsgObjs.length}
+              onClick={() => setDeleteMsgs(selectedMsgObjs)}
+            >
+              Delete
+            </button>
+            <button
+              className="select-bar-btn"
+              onClick={() => { setSelectMode(false); setSelectedIds([]); }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Footer (hidden on Posts feed & during multi-select) */}
+      {activeChat.type !== 'posts' && !selectMode && (
       <footer className="chat-footer">
+        {editingMsg && (
+          <div className="compose-context-bar edit">
+            <div className="compose-context-meta">
+              <div className="compose-context-title">✏️ Editing message</div>
+              <div className="compose-context-text">{editingMsg.text}</div>
+            </div>
+            <button className="pinned-bar-close" onClick={() => { setEditingMsg(null); setInput(''); }}>✕</button>
+          </div>
+        )}
+        {!editingMsg && replyTo && (
+          <div className="compose-context-bar">
+            <div className="compose-context-meta">
+              <div className="compose-context-title">↩ Replying to @{replyTo.sender}</div>
+              <div className="compose-context-text">{replyTo.snippet || (replyTo.fileName ? `📎 ${replyTo.fileName}` : 'Message')}</div>
+            </div>
+            <button className="pinned-bar-close" onClick={() => setReplyTo(null)}>✕</button>
+          </div>
+        )}
         {showEmoji && (
           <div ref={emojiRef} className="emoji-picker-wrap">
             <EmojiPicker onPick={(e) => { setInput((p) => p + e); inputRef.current?.focus(); }} />

@@ -52,7 +52,7 @@ const roomSchema = new mongoose.Schema({
 });
 
 const roomMessageSchema = new mongoose.Schema({
-  id: { type: String, required: true },
+  id: { type: String, required: true, index: true },
   room: { type: String, required: true, index: true },
   sender: { type: String, required: true },
   text: { type: String, default: '' },
@@ -67,11 +67,23 @@ const roomMessageSchema = new mongoose.Schema({
   fileSize: { type: Number, default: null },
   isVoice: { type: Boolean, default: false },
   filtered: { type: Boolean, default: false },
+  replyTo: { type: mongoose.Schema.Types.Mixed, default: null },
+  forwarded: { type: Boolean, default: false },
+  edited: { type: Boolean, default: false },
+  editedAt: { type: Number, default: null },
+  deletedForAll: { type: Boolean, default: false },
+  deletedAt: { type: Number, default: null },
+  deletedFor: { type: [String], default: [] },
+  starredBy: { type: [String], default: [] },
+  pinned: { type: Boolean, default: false },
+  pinnedBy: { type: String, default: null },
+  pinnedAt: { type: Number, default: null },
+  readBy: { type: [String], default: [] },
   timestamp: { type: Number, default: () => Date.now(), index: true },
 });
 
 const dmMessageSchema = new mongoose.Schema({
-  id: { type: String, required: true },
+  id: { type: String, required: true, index: true },
   dmKey: { type: String, required: true, index: true },
   sender: { type: String, required: true },
   recipient: { type: String, required: true },
@@ -86,7 +98,34 @@ const dmMessageSchema = new mongoose.Schema({
   fileType: { type: String, default: null },
   fileSize: { type: Number, default: null },
   isVoice: { type: Boolean, default: false },
+  replyTo: { type: mongoose.Schema.Types.Mixed, default: null },
+  forwarded: { type: Boolean, default: false },
+  edited: { type: Boolean, default: false },
+  editedAt: { type: Number, default: null },
+  deletedForAll: { type: Boolean, default: false },
+  deletedAt: { type: Number, default: null },
+  deletedFor: { type: [String], default: [] },
+  starredBy: { type: [String], default: [] },
+  pinned: { type: Boolean, default: false },
+  pinnedBy: { type: String, default: null },
+  pinnedAt: { type: Number, default: null },
+  readBy: { type: [String], default: [] },
   timestamp: { type: Number, default: () => Date.now(), index: true },
+});
+
+const callLogSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  callType: { type: String, enum: ['audio', 'video'], default: 'audio' },
+  host: { type: String, required: true, index: true },
+  allParticipants: { type: [String], default: [], index: true },
+  joinedParticipants: { type: [String], default: [] },
+  declinedBy: { type: [String], default: [] },
+  status: { type: String, default: 'completed' }, // completed | missed | declined | no_answer
+  startedAt: { type: Number, default: () => Date.now(), index: true },
+  connectedAt: { type: Number, default: null },
+  endedAt: { type: Number, default: () => Date.now() },
+  durationSec: { type: Number, default: 0 },
+  hiddenFor: { type: [String], default: [] },
 });
 
 const postSchema = new mongoose.Schema({
@@ -119,6 +158,7 @@ const SessionModel = mongoose.model('Session', sessionSchema);
 const RoomModel = mongoose.model('Room', roomSchema);
 const RoomMessageModel = mongoose.model('RoomMessage', roomMessageSchema);
 const DmMessageModel = mongoose.model('DmMessage', dmMessageSchema);
+const CallLogModel = mongoose.model('CallLog', callLogSchema);
 const PostModel = mongoose.model('Post', postSchema);
 const SettingModel = mongoose.model('Setting', settingSchema);
 const AuditLogModel = mongoose.model('AuditLog', auditLogSchema);
@@ -366,7 +406,7 @@ async function deleteRoom(name) {
   return db.rooms;
 }
 
-async function getRoomHistory(room, limit = 60) {
+async function getRoomHistory(room, limit = 150) {
   if (mongoConnected) {
     const docs = await RoomMessageModel.find({ room }).sort({ timestamp: -1 }).limit(limit).lean();
     return docs.reverse();
@@ -383,20 +423,30 @@ async function pushRoomMessage(msg) {
   const db = store.getDb();
   if (!db.roomHistory[msg.room]) db.roomHistory[msg.room] = [];
   db.roomHistory[msg.room].push(msg);
-  if (db.roomHistory[msg.room].length > 100) {
-    db.roomHistory[msg.room] = db.roomHistory[msg.room].slice(-100);
+  if (db.roomHistory[msg.room].length > 500) {
+    db.roomHistory[msg.room] = db.roomHistory[msg.room].slice(-500);
   }
   store.saveDb();
 }
 
-async function getDmHistory(userA, userB, limit = 100) {
+// Permanent friend DM history: never deleted on logout/login (high default limit + optional before cursor)
+async function getDmHistory(userA, userB, limit = 500, before = null) {
   const dmKey = store.getDmKey(userA, userB);
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 500, 2000));
   if (mongoConnected) {
-    const docs = await DmMessageModel.find({ dmKey }).sort({ timestamp: -1 }).limit(limit).lean();
+    const query = { dmKey };
+    if (before && Number.isFinite(Number(before))) {
+      query.timestamp = { $lt: Number(before) };
+    }
+    const docs = await DmMessageModel.find(query).sort({ timestamp: -1 }).limit(safeLimit).lean();
     return docs.reverse();
   }
   const db = store.getDb();
-  return (db.dmHistory[dmKey] || []).slice(-limit);
+  let list = db.dmHistory[dmKey] || [];
+  if (before && Number.isFinite(Number(before))) {
+    list = list.filter((m) => m.timestamp < Number(before));
+  }
+  return list.slice(-safeLimit);
 }
 
 async function pushDmMessage(msg) {
@@ -408,10 +458,153 @@ async function pushDmMessage(msg) {
   const db = store.getDb();
   if (!db.dmHistory[dmKey]) db.dmHistory[dmKey] = [];
   db.dmHistory[dmKey].push(msg);
-  if (db.dmHistory[dmKey].length > 150) {
-    db.dmHistory[dmKey] = db.dmHistory[dmKey].slice(-150);
+  // Keep up to 5000 messages in JSON fallback (unlimited in MongoDB Atlas)
+  if (db.dmHistory[dmKey].length > 5000) {
+    db.dmHistory[dmKey] = db.dmHistory[dmKey].slice(-5000);
   }
   store.saveDb();
+}
+
+async function findMessageById(scope, key, msgId) {
+  if (!msgId) return null;
+  if (mongoConnected) {
+    if (scope === 'dm') return DmMessageModel.findOne({ dmKey: key, id: msgId }).lean();
+    return RoomMessageModel.findOne({ room: key, id: msgId }).lean();
+  }
+  const db = store.getDb();
+  const list = scope === 'dm' ? (db.dmHistory[key] || []) : (db.roomHistory[key] || []);
+  return list.find((m) => m.id === msgId) || null;
+}
+
+async function updateMessage(scope, key, msgId, patch) {
+  if (mongoConnected) {
+    const Model = scope === 'dm' ? DmMessageModel : RoomMessageModel;
+    const filter = scope === 'dm' ? { dmKey: key, id: msgId } : { room: key, id: msgId };
+    return Model.findOneAndUpdate(filter, { $set: patch }, { returnDocument: 'after' }).lean();
+  }
+  const db = store.getDb();
+  const list = scope === 'dm' ? (db.dmHistory[key] || []) : (db.roomHistory[key] || []);
+  const idx = list.findIndex((m) => m.id === msgId);
+  if (idx === -1) return null;
+  list[idx] = { ...list[idx], ...patch };
+  store.saveDb();
+  return list[idx];
+}
+
+async function updateMessageArrayField(scope, key, msgId, field, username, add = true) {
+  if (mongoConnected) {
+    const Model = scope === 'dm' ? DmMessageModel : RoomMessageModel;
+    const filter = scope === 'dm' ? { dmKey: key, id: msgId } : { room: key, id: msgId };
+    const op = add ? { $addToSet: { [field]: username } } : { $pull: { [field]: username } };
+    return Model.findOneAndUpdate(filter, op, { returnDocument: 'after' }).lean();
+  }
+  const db = store.getDb();
+  const list = scope === 'dm' ? (db.dmHistory[key] || []) : (db.roomHistory[key] || []);
+  const idx = list.findIndex((m) => m.id === msgId);
+  if (idx === -1) return null;
+  const cur = new Set(list[idx][field] || []);
+  if (add) cur.add(username);
+  else cur.delete(username);
+  list[idx] = { ...list[idx], [field]: [...cur] };
+  store.saveDb();
+  return list[idx];
+}
+
+async function markDmMessagesRead(userA, userB, readerUsername) {
+  const dmKey = store.getDmKey(userA, userB);
+  if (mongoConnected) {
+    await DmMessageModel.updateMany(
+      { dmKey, recipient: readerUsername, readBy: { $ne: readerUsername } },
+      { $addToSet: { readBy: readerUsername } }
+    );
+    return;
+  }
+  const db = store.getDb();
+  const list = db.dmHistory[dmKey] || [];
+  let changed = false;
+  for (const m of list) {
+    if (m.recipient === readerUsername) {
+      const set = new Set(m.readBy || []);
+      if (!set.has(readerUsername)) {
+        set.add(readerUsername);
+        m.readBy = [...set];
+        changed = true;
+      }
+    }
+  }
+  if (changed) store.saveDb();
+}
+
+// ─── Separate Call History Storage (independent from friend chats!) ───
+async function createCallLog(entry) {
+  if (mongoConnected) {
+    const doc = await CallLogModel.findOneAndUpdate(
+      { id: entry.id },
+      { $set: entry },
+      { upsert: true, returnDocument: 'after' }
+    ).lean();
+    return doc;
+  }
+  const db = store.getDb();
+  if (!db.callLogs) db.callLogs = [];
+  const idx = db.callLogs.findIndex((c) => c.id === entry.id);
+  if (idx >= 0) db.callLogs[idx] = entry;
+  else db.callLogs.push(entry);
+  if (db.callLogs.length > 500) db.callLogs = db.callLogs.slice(-500);
+  store.saveDb();
+  return entry;
+}
+
+async function listCallLogsForUser(username, limit = 100) {
+  if (mongoConnected) {
+    return CallLogModel.find({
+      allParticipants: username,
+      hiddenFor: { $ne: username },
+    })
+      .sort({ startedAt: -1 })
+      .limit(limit)
+      .lean();
+  }
+  const db = store.getDb();
+  return (db.callLogs || [])
+    .filter((c) => (c.allParticipants || []).includes(username) && !(c.hiddenFor || []).includes(username))
+    .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+    .slice(0, limit);
+}
+
+async function deleteCallLogForUser(username, callId) {
+  if (mongoConnected) {
+    await CallLogModel.updateOne(
+      { id: callId, allParticipants: username },
+      { $addToSet: { hiddenFor: username } }
+    );
+    return;
+  }
+  const db = store.getDb();
+  const c = (db.callLogs || []).find((x) => x.id === callId && (x.allParticipants || []).includes(username));
+  if (c) {
+    c.hiddenFor = [...new Set([...(c.hiddenFor || []), username])];
+    store.saveDb();
+  }
+}
+
+async function clearCallLogsForUser(username) {
+  if (mongoConnected) {
+    await CallLogModel.updateMany(
+      { allParticipants: username, hiddenFor: { $ne: username } },
+      { $addToSet: { hiddenFor: username } }
+    );
+    return;
+  }
+  const db = store.getDb();
+  let changed = false;
+  for (const c of db.callLogs || []) {
+    if ((c.allParticipants || []).includes(username) && !(c.hiddenFor || []).includes(username)) {
+      c.hiddenFor = [...(c.hiddenFor || []), username];
+      changed = true;
+    }
+  }
+  if (changed) store.saveDb();
 }
 
 async function getBlockedWords() {
@@ -636,6 +829,14 @@ module.exports = {
   pushRoomMessage,
   getDmHistory,
   pushDmMessage,
+  findMessageById,
+  updateMessage,
+  updateMessageArrayField,
+  markDmMessagesRead,
+  createCallLog,
+  listCallLogsForUser,
+  deleteCallLogForUser,
+  clearCallLogsForUser,
   getBlockedWords,
   setBlockedWords,
   filterProfanityAsync,

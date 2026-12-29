@@ -248,6 +248,33 @@ function clearCallInviteTimer(call, username) {
 
 function deleteCall(call, reason = 'ended') {
   if (!call || !activeCalls.has(call.id)) return;
+  const endedAt = Date.now();
+  const allParts = [...new Set([call.host, ...(call.allInvited || []), ...(call.everJoined || []), ...call.participants, ...call.invited.keys()])].filter(Boolean);
+  const joinedParts = [...new Set([...(call.everJoined || []), call.host])].filter(Boolean);
+  const declinedBy = [...new Set([...(call.declinedSet || [])])];
+  const connected = Boolean(call.connectedAt);
+  const durationSec = connected ? Math.max(1, Math.round((endedAt - call.connectedAt) / 1000)) : 0;
+  let status = 'completed';
+  if (!connected) {
+    if (reason === 'declined' || declinedBy.length > 0) status = 'declined';
+    else if (reason === 'no_answer' || reason === 'missed') status = 'missed';
+    else status = 'missed';
+  }
+  const logEntry = {
+    id: call.id,
+    callType: call.callType || 'audio',
+    host: call.host,
+    allParticipants: allParts,
+    joinedParticipants: joinedParts,
+    declinedBy,
+    status,
+    startedAt: call.createdAt || endedAt,
+    connectedAt: call.connectedAt || null,
+    endedAt,
+    durationSec,
+    hiddenFor: [],
+  };
+
   for (const [invUser] of call.invited.entries()) {
     clearCallInviteTimer(call, invUser);
     sendToUsername(invUser, { type: 'CALL_CANCELLED', callId: call.id, reason });
@@ -259,6 +286,16 @@ function deleteCall(call, reason = 'ended') {
   }
   call.participants.clear();
   activeCalls.delete(call.id);
+
+  // Persist call history separately from chat messages
+  db.createCallLog(logEntry)
+    .then(async () => {
+      const profiles = await getCallProfiles(allParts);
+      for (const u of allParts) {
+        sendToUsername(u, { type: 'CALL_LOG_NEW', call: { ...logEntry, profiles } });
+      }
+    })
+    .catch((e) => console.error('Call log save failed:', e.message));
 }
 
 function removeUserFromActiveCall(username, reason = 'left') {
@@ -1096,8 +1133,139 @@ app.get('/api/users/:username/key', requireAuth, async (req, res) => {
 });
 
 app.get('/api/dm/:peer', requireAuth, async (req, res) => {
-  const messages = await db.getDmHistory(req.user.username, req.params.peer, 100);
-  res.json({ messages });
+  const peer = req.params.peer;
+  const limit = Math.max(1, Math.min(Number(req.query.limit) || 500, 2000));
+  const before = req.query.before ? Number(req.query.before) : null;
+  const messages = await db.getDmHistory(req.user.username, peer, limit, before);
+  // Hide only messages this user explicitly deleted for themselves
+  const visible = messages.filter((m) => !(m.deletedFor || []).includes(req.user.username));
+  res.json({ messages: visible, hasMore: messages.length >= limit });
+  // Mark incoming messages as read in background & notify sender
+  db.markDmMessagesRead(req.user.username, peer, req.user.username)
+    .then(() => {
+      sendToUsername(peer, { type: 'MESSAGE_READ', scope: 'dm', reader: req.user.username, peer: req.user.username });
+    })
+    .catch(() => {});
+});
+
+// ─────────────────────────────────────────────
+// WhatsApp-style Message Actions (Reply / Forward / Pin / Star / Edit / Delete / Read)
+// ─────────────────────────────────────────────
+app.post('/api/messages/action', requireAuth, async (req, res) => {
+  const me = req.user.username;
+  const { scope, target, msgId, action, text, ciphertext, iv, senderPubKey, recipientPubKey } = req.body || {};
+  if (!['dm', 'room'].includes(scope) || !target || !msgId || !action) {
+    return res.status(400).json({ error: 'scope, target, msgId, and action are required.' });
+  }
+  const key = scope === 'dm' ? store.getDmKey(me, target) : target;
+  const existing = await db.findMessageById(scope, key, msgId);
+  if (!existing) return res.status(404).json({ error: 'Message not found.' });
+
+  const emitUpdate = (updatedMsg) => {
+    const payload = { type: 'MESSAGE_UPDATED', scope, target, message: updatedMsg };
+    if (scope === 'dm') {
+      sendToUsername(existing.sender, { ...payload, peer: existing.recipient });
+      sendToUsername(existing.recipient, { ...payload, peer: existing.sender });
+    } else {
+      broadcastToRoom(target, payload);
+    }
+  };
+
+  if (action === 'star' || action === 'unstar') {
+    const updated = await db.updateMessageArrayField(scope, key, msgId, 'starredBy', me, action === 'star');
+    return res.json({ ok: true, message: updated });
+  }
+
+  if (action === 'delete_me') {
+    const updated = await db.updateMessageArrayField(scope, key, msgId, 'deletedFor', me, true);
+    return res.json({ ok: true, message: updated });
+  }
+
+  if (action === 'read') {
+    const updated = await db.updateMessageArrayField(scope, key, msgId, 'readBy', me, true);
+    if (scope === 'dm' && existing.sender !== me) {
+      sendToUsername(existing.sender, { type: 'MESSAGE_READ', scope: 'dm', msgId, reader: me, peer: me });
+    }
+    return res.json({ ok: true, message: updated });
+  }
+
+  if (action === 'pin' || action === 'unpin') {
+    const isPin = action === 'pin';
+    const updated = await db.updateMessage(scope, key, msgId, {
+      pinned: isPin,
+      pinnedBy: isPin ? me : null,
+      pinnedAt: isPin ? Date.now() : null,
+    });
+    emitUpdate(updated);
+    return res.json({ ok: true, message: updated });
+  }
+
+  if (action === 'edit') {
+    if (existing.sender !== me) return res.status(403).json({ error: 'You can only edit your own messages.' });
+    if (existing.deletedForAll) return res.status(400).json({ error: 'Cannot edit a deleted message.' });
+    const patch = { edited: true, editedAt: Date.now() };
+    if (existing.encrypted) {
+      if (!ciphertext || !iv) return res.status(400).json({ error: 'Encrypted payload required.' });
+      patch.ciphertext = ciphertext;
+      patch.iv = iv;
+      if (senderPubKey) patch.senderPubKey = senderPubKey;
+      if (recipientPubKey) patch.recipientPubKey = recipientPubKey;
+    } else {
+      const clean = String(text || '').trim();
+      if (!clean) return res.status(400).json({ error: 'Message text cannot be empty.' });
+      const { text: filteredText, filtered } = await db.filterProfanityAsync(clean);
+      patch.text = filteredText;
+      patch.filtered = filtered;
+    }
+    const updated = await db.updateMessage(scope, key, msgId, patch);
+    emitUpdate(updated);
+    return res.json({ ok: true, message: updated });
+  }
+
+  if (action === 'delete_everyone') {
+    if (existing.sender !== me && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Only the sender can delete this message for everyone.' });
+    }
+    const updated = await db.updateMessage(scope, key, msgId, {
+      deletedForAll: true,
+      deletedAt: Date.now(),
+      text: '',
+      ciphertext: '',
+      iv: '',
+      file: null,
+      fileCiphertext: null,
+      fileIv: null,
+      pinned: false,
+      pinnedBy: null,
+      pinnedAt: null,
+    });
+    emitUpdate(updated);
+    return res.json({ ok: true, message: updated });
+  }
+
+  return res.status(400).json({ error: 'Unknown action.' });
+});
+
+// ─────────────────────────────────────────────
+// Separate Call History REST APIs (independent from friend chats!)
+// ─────────────────────────────────────────────
+app.get('/api/calls', requireAuth, async (req, res) => {
+  const logs = await db.listCallLogsForUser(req.user.username, 120);
+  const allUsers = [...new Set(logs.flatMap((l) => l.allParticipants || []))];
+  const profiles = await getCallProfiles(allUsers);
+  res.json({
+    calls: logs.map((l) => ({ ...l, profiles })),
+  });
+});
+
+app.delete('/api/calls/:id', requireAuth, async (req, res) => {
+  await db.deleteCallLogForUser(req.user.username, req.params.id);
+  res.json({ ok: true });
+});
+
+app.delete('/api/calls', requireAuth, async (req, res) => {
+  await db.clearCallLogsForUser(req.user.username);
+  res.json({ ok: true });
 });
 
 // ─────────────────────────────────────────────
@@ -1575,6 +1743,8 @@ wss.on('connection', (ws) => {
           fileType: data.fileType || null,
           fileSize: data.fileSize || null,
           isVoice: Boolean(data.isVoice),
+          replyTo: data.replyTo || null,
+          forwarded: Boolean(data.forwarded),
           filtered: wasFiltered,
           timestamp: Date.now(),
         };
@@ -1624,6 +1794,8 @@ wss.on('connection', (ws) => {
           fileType: data.fileType || null,
           fileSize: data.fileSize || null,
           isVoice: Boolean(data.isVoice),
+          replyTo: data.replyTo || null,
+          forwarded: Boolean(data.forwarded),
           timestamp: Date.now(),
         };
 
@@ -1822,8 +1994,12 @@ wss.on('connection', (ws) => {
               callType,
               host: c.username,
               createdAt: Date.now(),
+              connectedAt: null,
               participants: new Set([c.username]),
               invited: new Map(),
+              allInvited: new Set(),
+              everJoined: new Set([c.username]),
+              declinedSet: new Set(),
             };
             activeCalls.set(callId, call);
             userActiveCall.set(c.username, callId);
@@ -1890,6 +2066,7 @@ wss.on('connection', (ws) => {
         }, CALL_RING_TIMEOUT_MS);
 
         call.invited.set(target, { by: c.username, at: Date.now(), timer });
+        if (call.allInvited) call.allInvited.add(target);
 
         const participantProfiles = await getCallProfiles([
           ...call.participants,
@@ -1957,6 +2134,8 @@ wss.on('connection', (ws) => {
 
         const existingParticipants = [...call.participants].filter((u) => u !== c.username);
         call.participants.add(c.username);
+        if (call.everJoined) call.everJoined.add(c.username);
+        if (!call.connectedAt && call.participants.size >= 2) call.connectedAt = Date.now();
         userActiveCall.set(c.username, call.id);
 
         const participantProfiles = await getCallProfiles([
@@ -1996,6 +2175,7 @@ wss.on('connection', (ws) => {
         if (call) {
           clearCallInviteTimer(call, c.username);
           call.invited.delete(c.username);
+          if (call.declinedSet) call.declinedSet.add(c.username);
           broadcastToCall(call, {
             type: 'CALL_DECLINED',
             callId: call.id,

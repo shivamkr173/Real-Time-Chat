@@ -83,6 +83,7 @@ function createInitialDb() {
     dmHistory: {},
     roomHistory: {},
     posts: [],
+    callLogs: [],
     auditLogs: [
       {
         id: `log-${Date.now()}`,
@@ -110,6 +111,7 @@ function loadDb() {
       if (!db.dmHistory) db.dmHistory = {};
       if (!db.roomHistory) db.roomHistory = {};
       if (!db.posts) db.posts = [];
+      if (!db.callLogs) db.callLogs = [];
       if (!db.auditLogs) db.auditLogs = [];
     } catch {
       db = createInitialDb();

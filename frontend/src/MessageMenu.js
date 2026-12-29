@@ -476,12 +476,13 @@ export function CallsHistoryTab({
           : (profiles[primary]?.displayName || primary || 'Call');
         const didJoin = (c.joinedParticipants || []).includes(myUsername);
         const isMissed = !isOutgoing && !didJoin;
+        const wasDeclined = (c.declinedBy || []).includes(myUsername) || c.status === 'declined';
         const isVideo = c.callType === 'video';
         const dur = fmtShortDur(c.durationSec);
         const statusLabel = isOutgoing
           ? (c.status === 'completed' ? `↗ Outgoing ${dur ? `· ${dur}` : ''}` : `↗ ${c.status === 'declined' ? 'Declined' : 'No answer'}`)
           : isMissed
-            ? `↙ Missed ${isVideo ? 'video' : 'voice'} call`
+            ? `↙ ${wasDeclined ? 'Declined' : 'Missed'} ${isVideo ? 'video' : 'voice'} call`
             : `↙ Incoming ${dur ? `· ${dur}` : ''}`;
 
         return (

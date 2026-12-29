@@ -206,6 +206,15 @@ async function detachSocketUser(ws) {
   const set = userSockets.get(username);
   if (set) {
     set.delete(ws);
+    // If this exact socket owned an active call, remove user from that call even if other idle tabs stay open
+    const ownedCallId = userActiveCall.get(username);
+    if (ownedCallId) {
+      const ownedCall = activeCalls.get(ownedCallId);
+      const ownerWs = ownedCall?.participantSockets?.get(username);
+      if (ownedCall && ownerWs === ws) {
+        removeUserFromActiveCall(username, 'disconnected');
+      }
+    }
     if (set.size === 0) {
       userSockets.delete(username);
       removeUserFromActiveCall(username, 'disconnected');
@@ -230,11 +239,31 @@ async function getCallProfiles(usernames = []) {
   return map;
 }
 
+function sendToOtherUserSockets(username, excludeWs, data) {
+  const set = userSockets.get(username);
+  if (!set) return;
+  const msg = JSON.stringify(data);
+  for (const sock of set) {
+    if (sock !== excludeWs && sock.readyState === WebSocket.OPEN) {
+      sock.send(msg);
+    }
+  }
+}
+
+function sendToCallMember(call, username, data) {
+  const ownerWs = call?.participantSockets?.get(username);
+  if (ownerWs && ownerWs.readyState === WebSocket.OPEN) {
+    sendTo(ownerWs, data);
+    return;
+  }
+  sendToUsername(username, data);
+}
+
 function broadcastToCall(call, payload, excludeUsername = null) {
   if (!call) return;
   for (const member of call.participants) {
     if (excludeUsername && member === excludeUsername) continue;
-    sendToUsername(member, payload);
+    sendToCallMember(call, member, payload);
   }
 }
 
@@ -282,9 +311,10 @@ function deleteCall(call, reason = 'ended') {
   call.invited.clear();
   for (const member of call.participants) {
     if (userActiveCall.get(member) === call.id) userActiveCall.delete(member);
-    sendToUsername(member, { type: 'CALL_ENDED', callId: call.id, reason });
+    sendToCallMember(call, member, { type: 'CALL_ENDED', callId: call.id, reason });
   }
   call.participants.clear();
+  if (call.participantSockets) call.participantSockets.clear();
   activeCalls.delete(call.id);
 
   // Persist call history separately from chat messages
@@ -325,6 +355,7 @@ function removeUserFromActiveCall(username, reason = 'left') {
   if (!call) return;
 
   call.participants.delete(username);
+  if (call.participantSockets) call.participantSockets.delete(username);
 
   if (call.participants.size === 0 || (call.participants.size === 1 && call.invited.size === 0)) {
     deleteCall(call, 'ended');
@@ -2220,6 +2251,7 @@ wss.on('connection', (ws) => {
               createdAt: Date.now(),
               connectedAt: null,
               participants: new Set([c.username]),
+              participantSockets: new Map([[c.username, ws]]),
               invited: new Map(),
               allInvited: new Set(),
               everJoined: new Set([c.username]),
@@ -2353,11 +2385,20 @@ wss.on('connection', (ws) => {
           removeUserFromActiveCall(c.username, 'left');
         }
 
+        // If another tab/device of this same user already answered this call, tell this tab quietly
+        const existingOwnerWs = call.participantSockets?.get(c.username);
+        if (call.participants.has(c.username) && existingOwnerWs && existingOwnerWs !== ws && existingOwnerWs.readyState === WebSocket.OPEN) {
+          sendTo(ws, { type: 'CALL_CANCELLED', callId: call.id, reason: 'answered_elsewhere' });
+          return;
+        }
+
         clearCallInviteTimer(call, c.username);
         call.invited.delete(c.username);
 
         const existingParticipants = [...call.participants].filter((u) => u !== c.username);
         call.participants.add(c.username);
+        if (!call.participantSockets) call.participantSockets = new Map();
+        call.participantSockets.set(c.username, ws);
         if (call.everJoined) call.everJoined.add(c.username);
         if (!call.connectedAt && call.participants.size >= 2) call.connectedAt = Date.now();
         userActiveCall.set(c.username, call.id);
@@ -2367,8 +2408,8 @@ wss.on('connection', (ws) => {
           ...call.invited.keys(),
         ]);
 
-        // Tell the joiner to create RTCPeerConnection + send CALL_OFFER to every existing participant
-        sendToUsername(c.username, {
+        // Send CALL_JOINED ONLY to the accepting tab/device so other tabs don't send conflicting offers!
+        sendTo(ws, {
           type: 'CALL_JOINED',
           callId: call.id,
           callType: call.callType,
@@ -2377,6 +2418,13 @@ wss.on('connection', (ws) => {
           participants: [...call.participants],
           invited: [...call.invited.keys()],
           participantProfiles,
+        });
+
+        // Quietly dismiss the ringing banner on this user's other open tabs/devices
+        sendToOtherUserSockets(c.username, ws, {
+          type: 'CALL_CANCELLED',
+          callId: call.id,
+          reason: 'answered_elsewhere',
         });
 
         // Tell all existing participants that a new peer joined (they wait for CALL_OFFER)
@@ -2397,9 +2445,19 @@ wss.on('connection', (ws) => {
         if (!c || !c.username) return;
         const call = data.callId ? activeCalls.get(data.callId) : null;
         if (call) {
+          // Ignore stale/duplicate declines from tabs after user already joined or wasn't invited
+          if (!call.invited.has(c.username) || call.participants.has(c.username)) {
+            return;
+          }
           clearCallInviteTimer(call, c.username);
           call.invited.delete(c.username);
           if (call.declinedSet) call.declinedSet.add(c.username);
+          // Dismiss ringing banner on this user's other tabs too
+          sendToOtherUserSockets(c.username, ws, {
+            type: 'CALL_CANCELLED',
+            callId: call.id,
+            reason: 'declined_elsewhere',
+          });
           broadcastToCall(call, {
             type: 'CALL_DECLINED',
             callId: call.id,
@@ -2426,6 +2484,12 @@ wss.on('connection', (ws) => {
         if (!c || !c.username) return;
         const callId = data.callId || userActiveCall.get(c.username);
         if (callId && activeCalls.has(callId)) {
+          const call = activeCalls.get(callId);
+          const ownerWs = call?.participantSockets?.get(c.username);
+          // Do not let an idle/other tab kill the active call on the real device
+          if (ownerWs && ownerWs !== ws && ownerWs.readyState === WebSocket.OPEN) {
+            return;
+          }
           removeUserFromActiveCall(c.username, 'left');
           return;
         }
@@ -2464,7 +2528,7 @@ wss.on('connection', (ws) => {
             sendTo(ws, { type: 'CALL_ERROR', callId: data.callId, fatal: false, message: 'Peer is not in this call.' });
             return;
           }
-          sendToUsername(data.target, { ...data, from: c.username });
+          sendToCallMember(call, data.target, { ...data, from: c.username });
           return;
         }
         // Legacy 1-to-1 friendship guard
@@ -2494,7 +2558,7 @@ wss.on('connection', (ws) => {
         if (data.callId) {
           const call = activeCalls.get(data.callId);
           if (!call || !call.participants.has(c.username) || !call.participants.has(data.target)) return;
-          sendToUsername(data.target, { ...data, from: c.username });
+          sendToCallMember(call, data.target, { ...data, from: c.username });
           return;
         }
         const payload = { ...data, from: c.username };

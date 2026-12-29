@@ -286,6 +286,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
   const hasTurnRef = useRef(false);
   const localStreamRef = useRef(null);
   const pendingIncomingRef = useRef(null);
+  const acceptingRef = useRef(false);
   const callIdRef = useRef(null);
   const callTypeRef = useRef('audio');
   const timerRef = useRef(null);
@@ -686,32 +687,61 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     });
   }, []);
 
-  // Fast mobile-friendly media constraints with automatic audio fallback
-  const acquireMedia = useCallback(async (callType, facing = 'user') => {
+  // Fast mobile- & laptop-friendly media constraints with automatic fallbacks
+  const acquireMedia = useCallback(async (callType, facing = 'user', allowEmpty = false) => {
     const audioConstraints = {
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true,
     };
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      if (allowEmpty) {
+        notify('Is device par mic/camera available nahi hai — listen-only mode mein connect ho rahe hain.');
+        return { stream: new MediaStream(), actualType: 'audio', noMic: true };
+      }
+      throw new Error('Media devices unavailable');
+    }
     if (callType !== 'video') {
-      return { stream: await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false }), actualType: 'audio' };
+      try {
+        return { stream: await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false }), actualType: 'audio' };
+      } catch (audErr) {
+        if (allowEmpty) {
+          notify('Mic access nahi mila — listen-only mode mein connect ho rahe hain.');
+          return { stream: new MediaStream(), actualType: 'audio', noMic: true };
+        }
+        throw audErr;
+      }
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraints,
         video: {
           facingMode: { ideal: facing },
-          width: { ideal: 480, max: 640 },
-          height: { ideal: 640, max: 640 },
-          frameRate: { ideal: 20, max: 24 },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 20, max: 30 },
         },
       });
       return { stream, actualType: 'video' };
-    } catch (videoErr) {
-      // Fall back to audio-only so call still connects even if camera is busy/denied on mobile
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
-      notify('Camera access nahi mila — audio mode mein connect ho rahe hain.');
-      return { stream, actualType: 'audio' };
+    } catch {
+      // Laptop webcams sometimes reject constraints — try plain { video: true, audio: true }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+        return { stream, actualType: 'video' };
+      } catch {
+        // Fall back to audio-only so call still connects even if camera is busy/denied
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+          notify('Camera access nahi mila — audio mode mein connect ho rahe hain.');
+          return { stream, actualType: 'audio' };
+        } catch (micErr) {
+          if (allowEmpty) {
+            notify('Mic/Camera access nahi mila — listen-only mode mein join ho rahe hain.');
+            return { stream: new MediaStream(), actualType: 'audio', noMic: true };
+          }
+          throw micErr;
+        }
+      }
     }
   }, [notify]);
 
@@ -744,7 +774,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         await fetchIceServers(2000);
       }
       const reqType = callType === 'video' ? 'video' : 'audio';
-      const { stream } = await acquireMedia(reqType, 'user');
+      const { stream } = await acquireMedia(reqType, 'user', false);
       callTypeRef.current = reqType;
       localStreamRef.current = stream;
       setLocalVideoStream(stream);
@@ -783,7 +813,8 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
 
   const acceptCall = useCallback(async () => {
     const incoming = pendingIncomingRef.current;
-    if (!incoming) return;
+    if (!incoming || acceptingRef.current) return;
+    acceptingRef.current = true;
     getRingAudioCtx();
     requestNotificationPermissionSafe();
     try {
@@ -793,13 +824,15 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       const reqType = incoming.callType === 'video' ? 'video' : 'audio';
       callTypeRef.current = reqType;
       callIdRef.current = incoming.callId;
-      const { stream } = await acquireMedia(reqType, 'user');
+      // NEVER auto-decline on Accept if mic/cam is busy on laptop — join listen-only instead!
+      const { stream, noMic } = await acquireMedia(reqType, 'user', true);
       localStreamRef.current = stream;
-      setLocalVideoStream(stream);
+      setLocalVideoStream(stream.getTracks().length ? stream : null);
       const hasCam = stream.getVideoTracks().length > 0;
-      setIsMuted(false);
+      const startMuted = Boolean(noMic || stream.getAudioTracks().length === 0);
+      setIsMuted(startMuted);
       setIsCamOff(reqType === 'video' && !hasCam);
-      mutedRef.current = false;
+      mutedRef.current = startMuted;
       camOffRef.current = reqType === 'video' && !hasCam;
       facingModeRef.current = 'user';
       setFacingMode('user');
@@ -807,9 +840,10 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
 
       socket.send({ type: 'CALL_JOIN', callId: incoming.callId });
     } catch (err) {
-      notify('Mic/Camera access failed: ' + err.message);
-      socket.send({ type: 'CALL_DECLINE', callId: incoming.callId });
+      notify('Call join error: ' + err.message);
       cleanup();
+    } finally {
+      acceptingRef.current = false;
     }
   }, [acquireMedia, cleanup, fetchIceServers, notify]);
 
@@ -1004,8 +1038,9 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       }),
 
       socket.on('CALL_INCOMING', (data) => {
+        // NEVER auto-send CALL_DECLINE here — another tab/device with a stale callId would kill the real call!
         if (callIdRef.current && callIdRef.current !== data.callId) {
-          socket.send({ type: 'CALL_DECLINE', callId: data.callId });
+          notify(`📞 Incoming ${data.callType === 'video' ? 'video' : 'voice'} call from ${data.from}`);
           return;
         }
         pendingIncomingRef.current = data;
@@ -1173,13 +1208,17 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
 
       socket.on('CALL_CANCELLED', (data) => {
         if (pendingIncomingRef.current?.callId === data.callId || callIdRef.current === data.callId) {
+          acceptingRef.current = false;
           if (data.reason === 'missed') notify('Missed call');
+          else if (data.reason === 'answered_elsewhere') notify('Call answered on another tab/device');
           cleanup();
         }
       }),
 
       socket.on('CALL_ENDED', (data) => {
-        if (callIdRef.current && data.callId && data.callId !== callIdRef.current) return;
+        if (!data.callId || (!callIdRef.current && !pendingIncomingRef.current)) return;
+        if (callIdRef.current && data.callId !== callIdRef.current) return;
+        acceptingRef.current = false;
         if (data.reason === 'declined') notify('Call was declined');
         else if (data.reason === 'no_answer') notify('No answer');
         else notify('Call ended');

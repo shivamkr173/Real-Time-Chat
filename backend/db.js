@@ -131,30 +131,8 @@ async function initDb() {
     mongoConnected = true;
     console.log('✅ Connected to MongoDB Atlas');
 
-    // Seed default admin if missing, and ensure existing admin is verified
-    const adminExists = await UserModel.findOne({ username: 'admin' }).lean();
-    if (!adminExists) {
-      const { salt, hash } = store.hashPassword('admin123');
-      await UserModel.create({
-        username: 'admin',
-        name: 'KRCC Administrator',
-        email: 'admin@krcc.app',
-        dob: '2000-01-01',
-        gender: 'Prefer not to say',
-        emailVerified: true,
-        passwordHash: hash,
-        salt,
-        role: 'admin',
-        banned: false,
-        bio: 'KRCC Administrator',
-        statusText: 'Online',
-      });
-    } else if (adminExists.emailVerified === false || adminExists.emailVerified === undefined) {
-      await UserModel.updateOne(
-        { username: 'admin' },
-        { $set: { emailVerified: true, email: adminExists.email || 'admin@krcc.app', name: adminExists.name || 'KRCC Administrator' } }
-      );
-    }
+    // Admin role is strictly controlled from MongoDB Atlas (users collection -> role: "admin").
+    // No default hardcoded admin account is auto-created.
 
     // Seed default rooms
     const roomCount = await RoomModel.countDocuments();

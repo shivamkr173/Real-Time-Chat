@@ -75,36 +75,9 @@ function verifyToken(token) {
   }
 }
 
-function createAdminUser() {
-  const adminCreds = hashPassword('admin123');
-  return {
-    username: 'admin',
-    name: 'KRCC Administrator',
-    email: 'admin@krcc.app',
-    dob: '2000-01-01',
-    gender: 'Prefer not to say',
-    emailVerified: true,
-    passwordHash: adminCreds.hash,
-    salt: adminCreds.salt,
-    role: 'admin',
-    banned: false,
-    bio: 'Official KRCC Chat Administrator',
-    statusText: 'Online',
-    avatarUrl: null,
-    publicKey: null,
-    friends: [],
-    incomingRequests: [],
-    outgoingRequests: [],
-    createdAt: Date.now(),
-    lastSeen: Date.now(),
-  };
-}
-
 function createInitialDb() {
   return {
-    users: {
-      admin: createAdminUser(),
-    },
+    users: {},
     rooms: [...DEFAULT_ROOMS],
     blockedWords: [...DEFAULT_BLOCKED_WORDS],
     dmHistory: {},
@@ -116,7 +89,7 @@ function createInitialDb() {
         action: 'SYSTEM_INIT',
         actor: 'system',
         target: 'database',
-        details: 'Initialized KRCC store with default admin account',
+        details: 'Initialized KRCC store (no default admin auto-created)',
         timestamp: Date.now(),
       },
     ],
@@ -138,11 +111,6 @@ function loadDb() {
       if (!db.roomHistory) db.roomHistory = {};
       if (!db.posts) db.posts = [];
       if (!db.auditLogs) db.auditLogs = [];
-      if (!db.users.admin) {
-        db.users.admin = createAdminUser();
-      } else if (db.users.admin.emailVerified === undefined) {
-        db.users.admin.emailVerified = true;
-      }
     } catch {
       db = createInitialDb();
       saveDb();

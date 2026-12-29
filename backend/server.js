@@ -247,7 +247,13 @@ app.get('/health', (req, res) => {
 });
 
 if (fs.existsSync(FRONTEND_BUILD)) {
-  app.use(express.static(FRONTEND_BUILD));
+  app.use(express.static(FRONTEND_BUILD, {
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('index.html')) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      }
+    },
+  }));
 } else {
   app.get('/', (req, res) => {
     res.status(200).send('KRCC Chat Server is running ✅');
@@ -1078,6 +1084,7 @@ if (fs.existsSync(FRONTEND_BUILD)) {
     if (req.path.startsWith('/api/')) {
       return res.status(404).json({ error: 'API route not found.' });
     }
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.sendFile(path.join(FRONTEND_BUILD, 'index.html'));
   });
 }

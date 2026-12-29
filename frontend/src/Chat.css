@@ -853,3 +853,19 @@
   color: var(--accent); padding: 9px 14px; border-radius: 10px;
   font-size: 12px; z-index: 80; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
 }
+
+/* User Panel Modal */
+.sidebar-user-card.clickable { cursor: pointer; transition: background .15s; }
+.sidebar-user-card.clickable:hover { background: var(--bg-elevated); }
+.user-panel-top {
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 12px; border-radius: 12px;
+  background: rgba(255,255,255,0.03); margin-bottom: 12px;
+}
+.e2ee-key-box {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 12px; border-radius: 9px;
+  background: rgba(107,203,119,0.08); border: 1px solid rgba(107,203,119,0.25);
+  font-size: 11px; color: var(--green); margin-bottom: 12px;
+}
+.e2ee-key-box code { color: #e8eaf0; font-family: monospace; }

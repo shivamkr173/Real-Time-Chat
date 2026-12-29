@@ -502,6 +502,12 @@ export default function ChatRoom({
   const [newRoomName, setNewRoomName] = useState('');
   const [newRoomPrivate, setNewRoomPrivate] = useState(false);
 
+  // User Panel modal
+  const [showUserPanel, setShowUserPanel] = useState(false);
+  const [profileBio, setProfileBio] = useState(currentUser.bio || '');
+  const [profileStatus, setProfileStatus] = useState(currentUser.statusText || 'Available');
+  const [savingProfile, setSavingProfile] = useState(false);
+
   const bottomRef = useRef(null);
   const typingTimeout = useRef(null);
   const fileInputRef = useRef(null);
@@ -1026,11 +1032,83 @@ export default function ChatRoom({
         </div>
       )}
 
+      {/* User Panel Modal */}
+      {showUserPanel && (
+        <div className="modal-backdrop" onClick={() => setShowUserPanel(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-hdr">
+              <h3>👤 User Panel</h3>
+              <button className="modal-close" onClick={() => setShowUserPanel(false)}>✕</button>
+            </div>
+            <div className="user-panel-top">
+              <Avatar name={username} size={48} />
+              <div>
+                <div className="modal-uname">{username}</div>
+                <div className="modal-status on">
+                  {currentUser.role === 'admin' ? '🛡️ Administrator' : '● Active Member'} · {friends.length} Friends
+                </div>
+              </div>
+            </div>
+            <div className="e2ee-key-box">
+              <span>🔒 E2EE Identity Key:</span>
+              <code>{keyBundle?.publicKeyJwk?.x ? `${keyBundle.publicKeyJwk.x.slice(0, 18)}...` : 'Active'}</code>
+            </div>
+            <form
+              className="modal-form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setSavingProfile(true);
+                try {
+                  await apiFetch('/api/auth/profile', {
+                    method: 'PUT',
+                    token,
+                    body: { bio: profileBio, statusText: profileStatus },
+                  });
+                  showToast('Profile updated!');
+                  setShowUserPanel(false);
+                } catch (err) {
+                  alert(err.message);
+                } finally {
+                  setSavingProfile(false);
+                }
+              }}
+            >
+              <label className="field-label">Status</label>
+              <input
+                className="modal-input"
+                style={{ marginBottom: 0 }}
+                value={profileStatus}
+                onChange={(e) => setProfileStatus(e.target.value)}
+                placeholder="Available, Busy, Gaming..."
+                maxLength={40}
+              />
+              <label className="field-label">Bio</label>
+              <input
+                className="modal-input"
+                style={{ marginBottom: 0 }}
+                value={profileBio}
+                onChange={(e) => setProfileBio(e.target.value)}
+                placeholder="Write something about yourself..."
+                maxLength={160}
+              />
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="submit" className="btn-primary-full" style={{ flex: 1 }} disabled={savingProfile}>
+                  {savingProfile ? 'Saving...' : 'Save Profile'}
+                </button>
+                <button type="button" className="leave-btn" onClick={onLogout}>Logout</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <header className="chat-header">
         <div className="chat-header-left">
           <button className="icon-btn" onClick={() => setSidebarOpen((v) => !v)} title="Toggle sidebar">
-            ☰
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <line x1="3" y1="6" x2="21" y2="6" /><line x1="3" y1="12" x2="21" y2="12" /><line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
           </button>
           <div className="room-info">
             {activeChat.type === 'dm' ? (
@@ -1059,8 +1137,15 @@ export default function ChatRoom({
           {activeChat.type === 'room' && (
             <span className="online-badge"><span className="online-dot" />{roomUsers.length}</span>
           )}
-          <button className="hdr-call-btn voice" onClick={handleVoiceCall} title="Voice call">📞</button>
-          <button className="hdr-call-btn video" onClick={handleVideoCall} title="Video call">📹</button>
+          <button className="hdr-call-btn voice" onClick={handleVoiceCall} title="Voice call">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2A19.79 19.79 0 0 1 1 5.18 2 2 0 0 1 3 3h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L7.91 10.96a16 16 0 0 0 6.29 6.29l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+          </button>
+          <button className="hdr-call-btn video" onClick={handleVideoCall} title="Video call">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+          </button>
+          <button className="hdr-filter-btn" onClick={() => setShowUserPanel(true)} title="User Panel & Profile">
+            👤 Profile
+          </button>
           {currentUser.role === 'admin' && (
             <button className="hdr-admin-btn" onClick={onOpenAdmin} title="Open Admin Panel">
               🛡️ Admin
@@ -1115,11 +1200,11 @@ export default function ChatRoom({
       {/* Body */}
       <div className="chat-body">
         <aside className={`chat-sidebar ${sidebarOpen ? 'open' : 'closed'}`}>
-          <div className="sidebar-user-card">
+          <div className="sidebar-user-card clickable" onClick={() => setShowUserPanel(true)} title="Open User Panel">
             <Avatar name={username} size={30} />
             <div className="sidebar-user-meta">
               <span className="sidebar-uname">{username}</span>
-              <span className="sidebar-urole">{currentUser.role === 'admin' ? '🛡️ Admin' : '🔒 E2EE Ready'}</span>
+              <span className="sidebar-urole">{currentUser.role === 'admin' ? '🛡️ Admin' : `● ${profileStatus}`}</span>
             </div>
           </div>
 
@@ -1295,10 +1380,10 @@ export default function ChatRoom({
         <div className="input-row">
           <div className="input-tools-left">
             <button className={`tool-btn ${showEmoji ? 'active' : ''}`} onClick={() => setShowEmoji((v) => !v)} title="Emoji">
-              😊
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
             </button>
             <button className="tool-btn" onClick={() => fileInputRef.current?.click()} title="Attach file">
-              📎
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
               <input ref={fileInputRef} type="file" accept="*/*" style={{ display: 'none' }} onChange={handleFileChange} />
             </button>
             <button
@@ -1307,7 +1392,7 @@ export default function ChatRoom({
               onTouchStart={startRecording} onTouchEnd={stopRecording}
               title="Hold to record voice message"
             >
-              🎙️
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
             </button>
           </div>
           <div className="input-wrap">
@@ -1328,7 +1413,7 @@ export default function ChatRoom({
             />
           </div>
           <button className={`send-btn ${input.trim() ? 'active' : ''}`} onClick={() => sendMessage()} disabled={!input.trim()}>
-            ➤
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
           </button>
         </div>
       </footer>

@@ -68,7 +68,9 @@ export default function App() {
       { type: 'AUTH', token, publicKey: publicKeyJwk || null },
       { type: 'JOIN', room: room || 'general' },
     ];
-    socket.connect(payloads);
+    socket.setRejoinPayloads(payloads);
+    socket.send(payloads[0]);
+    socket.send(payloads[1]);
   }, []);
 
   // Restore tab-scoped session on reload (supports independent accounts per tab!)

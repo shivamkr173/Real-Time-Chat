@@ -968,6 +968,7 @@ app.post('/api/auth/public-key', requireAuth, async (req, res) => {
   const { publicKey } = req.body || {};
   if (!publicKey) return res.status(400).json({ error: 'publicKey is required.' });
   await db.updateUser(req.user.username, { publicKey });
+  notifyFriendsKeyUpdated(req.user.username, publicKey).catch(() => {});
   res.json({ ok: true });
 });
 

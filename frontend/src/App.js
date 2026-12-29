@@ -1,11 +1,62 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import socket from './socket';
 import { apiFetch } from './api';
-import { ensureKeyPair } from './crypto';
+import { ensureKeyPair, keysMatch } from './crypto';
 import Login from './Login';
 import ChatRoom from './ChatRoom';
 import AdminPanel from './AdminPanel';
 import './App.css';
+
+class ErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div
+          style={{
+            minHeight: '100vh',
+            background: '#0a0c12',
+            color: '#e2e8f0',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 24,
+            textAlign: 'center',
+            fontFamily: 'sans-serif',
+            gap: 14,
+          }}
+        >
+          <h2 style={{ margin: 0 }}>Something went wrong</h2>
+          <p style={{ color: '#94a3b8', maxWidth: 420, margin: 0, fontSize: 13 }}>
+            {String(this.state.error?.message || this.state.error)}
+          </p>
+          <button
+            onClick={() => window.location.reload()}
+            style={{
+              background: '#00d4ff',
+              color: '#06131c',
+              border: 'none',
+              padding: '10px 20px',
+              borderRadius: 10,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            Reload App
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export default function App() {
   const [session, setSession] = useState(null); // { token, user, rooms, blockedWords, room, keyBundle }
@@ -15,14 +66,14 @@ export default function App() {
   const connectSocketSession = useCallback((token, room, publicKeyJwk) => {
     const payloads = [
       { type: 'AUTH', token, publicKey: publicKeyJwk || null },
-      { type: 'JOIN', room },
+      { type: 'JOIN', room: room || 'general' },
     ];
-    socket.setRejoinPayloads(payloads);
-    socket.send(payloads[0]);
-    socket.send(payloads[1]);
+    socket.connect(payloads);
   }, []);
 
+  // Restore tab-scoped session on reload (supports independent accounts per tab!)
   useEffect(() => {
+    // If user clicked a password-reset email link, skip auto-restore so Reset screen opens directly
     const params = new URLSearchParams(window.location.search);
     if (params.get('resetToken')) {
       setBooting(false);
@@ -114,38 +165,56 @@ export default function App() {
 
   if (booting) {
     return (
-      <div style={{ minHeight: '100vh', background: '#0a0c12', color: '#7c8299', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif' }}>
+      <div
+        style={{
+          minHeight: '100vh',
+          background: '#0a0c12',
+          color: '#7c8299',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontFamily: 'sans-serif',
+        }}
+      >
         Restoring encrypted session...
       </div>
     );
   }
 
   if (!session) {
-    return <Login onLogin={handleLogin} />;
+    return (
+      <ErrorBoundary>
+        <Login onLogin={handleLogin} />
+      </ErrorBoundary>
+    );
   }
 
   if (view === 'admin' && session.user.role === 'admin') {
     return (
-      <AdminPanel
-        token={session.token}
-        currentUser={session.user}
-        onBackToChat={() => setView('chat')}
-        onLogout={handleLogout}
-      />
+      <ErrorBoundary>
+        <AdminPanel
+          token={session.token}
+          currentUser={session.user}
+          onBackToChat={() => setView('chat')}
+          onLogout={handleLogout}
+        />
+      </ErrorBoundary>
     );
   }
 
   return (
-    <ChatRoom
-      token={session.token}
-      currentUser={session.user}
-      initialRooms={session.rooms}
-      initialBlockedWords={session.blockedWords}
-      room={session.room}
-      keyBundle={session.keyBundle}
-      onSwitchRoom={handleRoomChange}
-      onOpenAdmin={() => setView('admin')}
-      onLogout={handleLogout}
-    />
+    <ErrorBoundary>
+      <ChatRoom
+        token={session.token}
+        currentUser={session.user}
+        initialRooms={session.rooms}
+        initialBlockedWords={session.blockedWords}
+        room={session.room}
+        keyBundle={session.keyBundle}
+        onSwitchRoom={handleRoomChange}
+        onOpenAdmin={() => setView('admin')}
+        onLogout={handleLogout}
+      />
+    </ErrorBoundary>
   );
 }

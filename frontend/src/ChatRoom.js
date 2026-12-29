@@ -353,12 +353,14 @@ export default function ChatRoom({
     setTimeout(() => setToast(''), 3200);
   }, []);
 
+  const [previewImage, setPreviewImage] = useState(null); // { src, name }
+
   const {
-    callState, localVideoStream, remoteStreams, peerMedia,
-    isMuted, isCamOff, callTimer,
+    callState, localVideoStream, remoteStreams, streamRev, peerMedia, peerStatus,
+    isMuted, isCamOff, facingMode, callTimer,
     minimized, setMinimized, showAddModal, setShowAddModal,
-    startCall, addParticipant, acceptCall, rejectCall, endCall, toggleMute, toggleCam,
-  } = useGroupWebRTC(room, username, showToast);
+    startCall, addParticipant, acceptCall, rejectCall, endCall, toggleMute, toggleCam, switchCamera,
+  } = useGroupWebRTC(room, username, showToast, token);
 
   // Helper to decrypt a DM payload
   const decryptDmItem = useCallback(async (d, peerUsername) => {

@@ -19,6 +19,10 @@ const wss = new WebSocket.Server({ server });
 const rooms = new Map();       // Map<roomName, Set<{ ws, username }>>
 const clients = new Map();     // Map<ws, { username, role, room }>
 const userSockets = new Map(); // Map<username, Set<ws>>
+const activeCalls = new Map(); // Map<callId, { id, callType, host, createdAt, participants: Set<string>, invited: Map<string, { by, at, timer }> }>
+const userActiveCall = new Map(); // Map<username, callId>
+const MAX_CALL_PARTICIPANTS = 6;
+const CALL_RING_TIMEOUT_MS = 45 * 1000;
 
 const OTP_TTL_MS = 15 * 60 * 1000;
 const ALLOWED_GENDERS = ['Male', 'Female', 'Other', 'Prefer not to say'];
@@ -191,10 +195,100 @@ async function detachSocketUser(ws) {
     set.delete(ws);
     if (set.size === 0) {
       userSockets.delete(username);
+      removeUserFromActiveCall(username, 'disconnected');
       await db.updateUser(username, { lastSeen: Date.now() });
       await notifyFriendsPresence(username, false);
     }
   }
+}
+
+async function getCallProfiles(usernames = []) {
+  const map = {};
+  await Promise.all(
+    [...new Set(usernames)].map(async (u) => {
+      const user = await db.findUser(u);
+      map[u] = {
+        username: u,
+        displayName: user?.name || user?.displayName || u,
+        avatar: user?.avatarUrl || user?.avatar || null,
+      };
+    })
+  );
+  return map;
+}
+
+function broadcastToCall(call, payload, excludeUsername = null) {
+  if (!call) return;
+  for (const member of call.participants) {
+    if (excludeUsername && member === excludeUsername) continue;
+    sendToUsername(member, payload);
+  }
+}
+
+function clearCallInviteTimer(call, username) {
+  const inv = call?.invited?.get(username);
+  if (inv?.timer) {
+    clearTimeout(inv.timer);
+    inv.timer = null;
+  }
+}
+
+function deleteCall(call, reason = 'ended') {
+  if (!call || !activeCalls.has(call.id)) return;
+  for (const [invUser] of call.invited.entries()) {
+    clearCallInviteTimer(call, invUser);
+    sendToUsername(invUser, { type: 'CALL_CANCELLED', callId: call.id, reason });
+  }
+  call.invited.clear();
+  for (const member of call.participants) {
+    if (userActiveCall.get(member) === call.id) userActiveCall.delete(member);
+    sendToUsername(member, { type: 'CALL_ENDED', callId: call.id, reason });
+  }
+  call.participants.clear();
+  activeCalls.delete(call.id);
+}
+
+function removeUserFromActiveCall(username, reason = 'left') {
+  // Also cancel any pending incoming invites targeting this disconnected user
+  for (const call of activeCalls.values()) {
+    if (call.invited.has(username)) {
+      clearCallInviteTimer(call, username);
+      call.invited.delete(username);
+      broadcastToCall(call, {
+        type: 'CALL_DECLINED',
+        callId: call.id,
+        username,
+        reason,
+        invited: [...call.invited.keys()],
+        participants: [...call.participants],
+      });
+      if (call.participants.size <= 1 && call.invited.size === 0) {
+        deleteCall(call, reason);
+      }
+    }
+  }
+
+  const callId = userActiveCall.get(username);
+  if (!callId) return;
+  userActiveCall.delete(username);
+  const call = activeCalls.get(callId);
+  if (!call) return;
+
+  call.participants.delete(username);
+
+  if (call.participants.size === 0 || (call.participants.size === 1 && call.invited.size === 0)) {
+    deleteCall(call, 'ended');
+    return;
+  }
+
+  broadcastToCall(call, {
+    type: 'CALL_PARTICIPANT_LEFT',
+    callId: call.id,
+    username,
+    reason,
+    participants: [...call.participants],
+    invited: [...call.invited.keys()],
+  });
 }
 
 function sanitize(user, opts) {
@@ -1610,15 +1704,310 @@ wss.on('connection', (ws) => {
         break;
       }
 
-      // ─── Friends-Only WebRTC Calling ───
+      // ─── Friends-Only Group WebRTC Calling (WhatsApp-style Mesh) ───
+      case 'CALL_INVITE': {
+        const c = clients.get(ws);
+        if (!c || !c.username || !data.target) return;
+        const target = String(data.target).trim();
+        if (target === c.username) return;
+
+        // Only require friendship between the INVITER and the TARGET
+        // (does NOT require target to be friends with everyone already in the call)
+        const me = await db.findUser(c.username);
+        const isFriend = Boolean(me && (me.friends || []).includes(target));
+        if (!isFriend) {
+          sendTo(ws, {
+            type: 'CALL_ERROR',
+            callId: data.callId || null,
+            fatal: !data.callId,
+            message: 'Audio/Video call sirf friends ko add kar sakte ho! Pehle friend banayein.',
+          });
+          return;
+        }
+
+        if (!isUserOnline(target)) {
+          sendTo(ws, {
+            type: 'CALL_ERROR',
+            callId: data.callId || null,
+            fatal: !data.callId,
+            message: `${target} abhi offline hai.`,
+          });
+          return;
+        }
+
+        const targetBusyCallId = userActiveCall.get(target);
+        if (targetBusyCallId && targetBusyCallId !== data.callId) {
+          sendTo(ws, {
+            type: 'CALL_ERROR',
+            callId: data.callId || null,
+            fatal: !data.callId,
+            message: `${target} abhi dusri call par busy hai.`,
+          });
+          return;
+        }
+
+        let call = data.callId ? activeCalls.get(data.callId) : null;
+        const isNewCall = !call;
+
+        if (isNewCall) {
+          const existingMine = userActiveCall.get(c.username);
+          if (existingMine && activeCalls.has(existingMine)) {
+            call = activeCalls.get(existingMine);
+          } else {
+            const callType = data.callType === 'video' ? 'video' : 'audio';
+            const callId = `call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+            call = {
+              id: callId,
+              callType,
+              host: c.username,
+              createdAt: Date.now(),
+              participants: new Set([c.username]),
+              invited: new Map(),
+            };
+            activeCalls.set(callId, call);
+            userActiveCall.set(c.username, callId);
+          }
+        } else {
+          if (!call.participants.has(c.username)) {
+            sendTo(ws, {
+              type: 'CALL_ERROR',
+              callId: call.id,
+              fatal: false,
+              message: 'You are not in this call.',
+            });
+            return;
+          }
+        }
+
+        if (call.participants.has(target)) {
+          sendTo(ws, {
+            type: 'CALL_ERROR',
+            callId: call.id,
+            fatal: false,
+            message: `${target} pehle se call mein hai.`,
+          });
+          return;
+        }
+
+        if (call.participants.size + call.invited.size >= MAX_CALL_PARTICIPANTS) {
+          sendTo(ws, {
+            type: 'CALL_ERROR',
+            callId: call.id,
+            fatal: false,
+            message: `Max ${MAX_CALL_PARTICIPANTS} participants allowed in one call.`,
+          });
+          return;
+        }
+
+        // Prevent duplicate ring
+        if (call.invited.has(target)) {
+          sendTo(ws, {
+            type: 'CALL_ERROR',
+            callId: call.id,
+            fatal: false,
+            message: `${target} ko pehle se ring ja rahi hai.`,
+          });
+          return;
+        }
+
+        const timer = setTimeout(() => {
+          const liveCall = activeCalls.get(call.id);
+          if (!liveCall || !liveCall.invited.has(target)) return;
+          liveCall.invited.delete(target);
+          sendToUsername(target, { type: 'CALL_CANCELLED', callId: liveCall.id, reason: 'missed' });
+          broadcastToCall(liveCall, {
+            type: 'CALL_DECLINED',
+            callId: liveCall.id,
+            username: target,
+            reason: 'no_answer',
+            invited: [...liveCall.invited.keys()],
+            participants: [...liveCall.participants],
+          });
+          if (liveCall.participants.size <= 1 && liveCall.invited.size === 0) {
+            deleteCall(liveCall, 'no_answer');
+          }
+        }, CALL_RING_TIMEOUT_MS);
+
+        call.invited.set(target, { by: c.username, at: Date.now(), timer });
+
+        const participantProfiles = await getCallProfiles([
+          ...call.participants,
+          ...call.invited.keys(),
+        ]);
+
+        if (isNewCall) {
+          sendTo(ws, {
+            type: 'CALL_CREATED',
+            callId: call.id,
+            callType: call.callType,
+            host: call.host,
+            participants: [...call.participants],
+            invited: [...call.invited.keys()],
+            participantProfiles,
+          });
+        } else {
+          broadcastToCall(call, {
+            type: 'CALL_INVITED',
+            callId: call.id,
+            target,
+            by: c.username,
+            participants: [...call.participants],
+            invited: [...call.invited.keys()],
+            participantProfiles,
+          });
+        }
+
+        sendToUsername(target, {
+          type: 'CALL_INCOMING',
+          callId: call.id,
+          callType: call.callType,
+          from: c.username,
+          host: call.host,
+          participants: [...call.participants],
+          invited: [...call.invited.keys()],
+          participantProfiles,
+          isGroupAdd: call.participants.size > 1,
+          room: data.room || c.room || null,
+        });
+        break;
+      }
+
+      case 'CALL_JOIN': {
+        const c = clients.get(ws);
+        if (!c || !c.username || !data.callId) return;
+        const call = activeCalls.get(data.callId);
+        if (!call) {
+          sendTo(ws, { type: 'CALL_ERROR', callId: data.callId, fatal: true, message: 'This call has already ended.' });
+          return;
+        }
+        if (!call.invited.has(c.username) && !call.participants.has(c.username)) {
+          sendTo(ws, { type: 'CALL_ERROR', callId: data.callId, fatal: true, message: 'You are not invited to this call.' });
+          return;
+        }
+
+        // If user was in another call, leave it first
+        const prevCallId = userActiveCall.get(c.username);
+        if (prevCallId && prevCallId !== call.id) {
+          removeUserFromActiveCall(c.username, 'left');
+        }
+
+        clearCallInviteTimer(call, c.username);
+        call.invited.delete(c.username);
+
+        const existingParticipants = [...call.participants].filter((u) => u !== c.username);
+        call.participants.add(c.username);
+        userActiveCall.set(c.username, call.id);
+
+        const participantProfiles = await getCallProfiles([
+          ...call.participants,
+          ...call.invited.keys(),
+        ]);
+
+        // Tell the joiner to create RTCPeerConnection + send CALL_OFFER to every existing participant
+        sendToUsername(c.username, {
+          type: 'CALL_JOINED',
+          callId: call.id,
+          callType: call.callType,
+          host: call.host,
+          existingParticipants,
+          participants: [...call.participants],
+          invited: [...call.invited.keys()],
+          participantProfiles,
+        });
+
+        // Tell all existing participants that a new peer joined (they wait for CALL_OFFER)
+        broadcastToCall(call, {
+          type: 'CALL_PARTICIPANT_JOINED',
+          callId: call.id,
+          username: c.username,
+          participants: [...call.participants],
+          invited: [...call.invited.keys()],
+          participantProfiles,
+        }, c.username);
+        break;
+      }
+
+      case 'CALL_DECLINE':
+      case 'CALL_REJECT': {
+        const c = clients.get(ws);
+        if (!c || !c.username) return;
+        const call = data.callId ? activeCalls.get(data.callId) : null;
+        if (call) {
+          clearCallInviteTimer(call, c.username);
+          call.invited.delete(c.username);
+          broadcastToCall(call, {
+            type: 'CALL_DECLINED',
+            callId: call.id,
+            username: c.username,
+            reason: 'declined',
+            invited: [...call.invited.keys()],
+            participants: [...call.participants],
+          });
+          if (call.participants.size <= 1 && call.invited.size === 0) {
+            deleteCall(call, 'declined');
+          }
+          return;
+        }
+        // Legacy fallback
+        if (data.target && userSockets.has(data.target)) {
+          sendToUsername(data.target, { ...data, from: c.username });
+        }
+        break;
+      }
+
+      case 'CALL_LEAVE':
+      case 'CALL_END': {
+        const c = clients.get(ws);
+        if (!c || !c.username) return;
+        const callId = data.callId || userActiveCall.get(c.username);
+        if (callId && activeCalls.has(callId)) {
+          removeUserFromActiveCall(c.username, 'left');
+          return;
+        }
+        // Legacy fallback
+        if (data.target && userSockets.has(data.target)) {
+          sendToUsername(data.target, { ...data, from: c.username });
+        } else if (c.room) {
+          broadcastToRoom(c.room, { ...data, from: c.username }, ws);
+        }
+        break;
+      }
+
+      case 'CALL_MEDIA_STATE': {
+        const c = clients.get(ws);
+        if (!c || !c.username) return;
+        const callId = data.callId || userActiveCall.get(c.username);
+        const call = callId ? activeCalls.get(callId) : null;
+        if (!call || !call.participants.has(c.username)) return;
+        broadcastToCall(call, {
+          type: 'CALL_MEDIA_STATE',
+          callId: call.id,
+          username: c.username,
+          muted: Boolean(data.muted),
+          camOff: Boolean(data.camOff),
+        }, c.username);
+        break;
+      }
+
       case 'CALL_OFFER': {
         const c = clients.get(ws);
         if (!c || !c.username || !data.target) return;
+        if (data.callId) {
+          const call = activeCalls.get(data.callId);
+          if (!call || !call.participants.has(c.username) || !call.participants.has(data.target)) {
+            sendTo(ws, { type: 'CALL_ERROR', callId: data.callId, fatal: false, message: 'Peer is not in this call.' });
+            return;
+          }
+          sendToUsername(data.target, { ...data, from: c.username });
+          return;
+        }
+        // Legacy 1-to-1 friendship guard
         const me = await db.findUser(c.username);
         const isFriend = Boolean(me && (me.friends || []).includes(data.target));
         if (!isFriend) {
           sendTo(ws, {
             type: 'CALL_ERROR',
+            fatal: true,
             message: 'Audio/Video calls are only allowed after becoming friends! You can still chat normally.',
           });
           return;
@@ -1633,20 +2022,20 @@ wss.on('connection', (ws) => {
       }
 
       case 'CALL_ANSWER':
-      case 'ICE_CANDIDATE':
-      case 'CALL_REJECT':
-      case 'CALL_END': {
+      case 'ICE_CANDIDATE': {
         const c = clients.get(ws);
-        if (!c || !c.username) return;
+        if (!c || !c.username || !data.target) return;
+        if (data.callId) {
+          const call = activeCalls.get(data.callId);
+          if (!call || !call.participants.has(c.username) || !call.participants.has(data.target)) return;
+          sendToUsername(data.target, { ...data, from: c.username });
+          return;
+        }
         const payload = { ...data, from: c.username };
-        if (data.target) {
-          if (userSockets.has(data.target)) {
-            sendToUsername(data.target, payload);
-          } else if (c.room) {
-            sendToUserInRoom(c.room, data.target, payload);
-          }
+        if (userSockets.has(data.target)) {
+          sendToUsername(data.target, payload);
         } else if (c.room) {
-          broadcastToRoom(c.room, payload, ws);
+          sendToUserInRoom(c.room, data.target, payload);
         }
         break;
       }

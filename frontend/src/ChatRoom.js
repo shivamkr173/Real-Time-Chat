@@ -3,6 +3,7 @@ import socket from './socket';
 import { apiFetch } from './api';
 import { deriveSharedKey, deriveRoomKey, encryptText, decryptText } from './crypto';
 import PostsPanel from './PostsPanel';
+import { useGroupWebRTC, GroupCallOverlay } from './GroupCall';
 import './Chat.css';
 
 // ─────────────────────────────────────────────
@@ -87,283 +88,6 @@ function EmojiPicker({ onPick }) {
       <div className="emoji-grid">
         {emojis.map((e,i) => <button key={i} className="emoji-btn" onClick={() => onPick(e)}>{e}</button>)}
         {emojis.length === 0 && <span className="emoji-empty">No results</span>}
-      </div>
-    </div>
-  );
-}
-
-// ─────────────────────────────────────────────
-// WebRTC Hook
-// ─────────────────────────────────────────────
-const ICE_CONFIG = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
-  ],
-  iceCandidatePoolSize: 10,
-};
-
-function useWebRTC(room) {
-  const pc             = useRef(null);
-  const localStream    = useRef(null);
-  const pendingOffer   = useRef(null);
-  const iceBuf         = useRef([]);
-  const remoteSet      = useRef(false);
-  const timerRef       = useRef(null);
-  const targetRef      = useRef(null);
-
-  const [callState,       setCallState]       = useState({ status:'idle' });
-  const [localVideoStream,setLocalVideoStream] = useState(null);
-  const [remoteStream,    setRemoteStream]     = useState(null);
-  const [isMuted,         setIsMuted]          = useState(false);
-  const [isCamOff,        setIsCamOff]         = useState(false);
-  const [callTimer,       setCallTimer]        = useState(0);
-
-  const cleanup = useCallback(() => {
-    clearInterval(timerRef.current);
-    setCallTimer(0);
-    if (localStream.current) {
-      localStream.current.getTracks().forEach(t => t.stop());
-      localStream.current = null;
-    }
-    if (pc.current) { pc.current.close(); pc.current = null; }
-    iceBuf.current = [];
-    remoteSet.current = false;
-    targetRef.current = null;
-    setLocalVideoStream(null);
-    setRemoteStream(null);
-    setIsMuted(false);
-    setIsCamOff(false);
-    setCallState({ status:'idle' });
-    pendingOffer.current = null;
-  }, []);
-
-  const flushIce = useCallback(async () => {
-    if (!pc.current) return;
-    for (const c of iceBuf.current) {
-      try { await pc.current.addIceCandidate(new RTCIceCandidate(c)); } catch {}
-    }
-    iceBuf.current = [];
-  }, []);
-
-  const createPC = useCallback((target) => {
-    if (pc.current) { pc.current.close(); }
-    const conn = new RTCPeerConnection(ICE_CONFIG);
-
-    conn.onicecandidate = (e) => {
-      if (e.candidate) {
-        socket.send({ type:'ICE_CANDIDATE', target, candidate: e.candidate.toJSON(), room });
-      }
-    };
-
-    const remoteMediaStream = new MediaStream();
-    conn.ontrack = (e) => {
-      e.streams[0].getTracks().forEach(t => remoteMediaStream.addTrack(t));
-      setRemoteStream(remoteMediaStream);
-    };
-
-    conn.onconnectionstatechange = () => {
-      if (['failed','disconnected'].includes(conn.connectionState)) cleanup();
-    };
-
-    pc.current = conn;
-    return conn;
-  }, [cleanup, room]);
-
-  const startCall = useCallback(async (target, callType) => {
-    try {
-      targetRef.current = target;
-      const constraints = {
-        audio: { echoCancellation:true, noiseSuppression:true, sampleRate:48000 },
-        video: callType === 'video' ? { width:640, height:480, frameRate:24 } : false,
-      };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      localStream.current = stream;
-      setLocalVideoStream(stream);
-
-      const conn = createPC(target);
-      stream.getTracks().forEach(t => conn.addTrack(t, stream));
-
-      const offer = await conn.createOffer({ offerToReceiveAudio:true, offerToReceiveVideo: callType==='video' });
-      await conn.setLocalDescription(offer);
-
-      socket.send({ type:'CALL_OFFER', target, offer: conn.localDescription.toJSON(), callType, room });
-      setCallState({ status:'calling', type:callType, target });
-    } catch (err) {
-      alert('Cannot access mic/camera: ' + err.message);
-      cleanup();
-    }
-  }, [createPC, cleanup, room]);
-
-  const acceptCall = useCallback(async () => {
-    const { from, offer, callType } = pendingOffer.current;
-    try {
-      targetRef.current = from;
-      const constraints = {
-        audio: { echoCancellation:true, noiseSuppression:true, sampleRate:48000 },
-        video: callType === 'video' ? { width:640, height:480, frameRate:24 } : false,
-      };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      localStream.current = stream;
-      setLocalVideoStream(stream);
-
-      const conn = createPC(from);
-      stream.getTracks().forEach(t => conn.addTrack(t, stream));
-
-      await conn.setRemoteDescription(new RTCSessionDescription(offer));
-      remoteSet.current = true;
-      await flushIce();
-
-      const answer = await conn.createAnswer();
-      await conn.setLocalDescription(answer);
-
-      socket.send({ type:'CALL_ANSWER', target:from, answer: conn.localDescription.toJSON(), room });
-      setCallState({ status:'active', type:callType, target:from });
-      timerRef.current = setInterval(() => setCallTimer(t => t+1), 1000);
-    } catch (err) {
-      alert('Cannot access mic/camera: ' + err.message);
-      if (pendingOffer.current) socket.send({ type:'CALL_REJECT', target:pendingOffer.current.from, room });
-      cleanup();
-    }
-  }, [createPC, flushIce, cleanup, room]);
-
-  const rejectCall = useCallback(() => {
-    if (pendingOffer.current) socket.send({ type:'CALL_REJECT', target:pendingOffer.current.from, room });
-    cleanup();
-  }, [cleanup, room]);
-
-  const endCall = useCallback(() => {
-    const t = targetRef.current || (callState && callState.target);
-    if (t) socket.send({ type:'CALL_END', target:t, room });
-    cleanup();
-  }, [callState, cleanup, room]);
-
-  const toggleMute = useCallback(() => {
-    if (!localStream.current) return;
-    localStream.current.getAudioTracks().forEach(t => { t.enabled = !t.enabled; });
-    setIsMuted(m => !m);
-  }, []);
-
-  const toggleCam = useCallback(() => {
-    if (!localStream.current) return;
-    localStream.current.getVideoTracks().forEach(t => { t.enabled = !t.enabled; });
-    setIsCamOff(c => !c);
-  }, []);
-
-  useEffect(() => {
-    const offs = [
-      socket.on('CALL_OFFER', (data) => {
-        pendingOffer.current = { from:data.from, offer:data.offer, callType:data.callType };
-        setCallState({ status:'incoming', type:data.callType, from:data.from });
-      }),
-      socket.on('CALL_ANSWER', async (data) => {
-        if (!pc.current) return;
-        try {
-          await pc.current.setRemoteDescription(new RTCSessionDescription(data.answer));
-          remoteSet.current = true;
-          await flushIce();
-          setCallState(prev => ({ ...prev, status:'active' }));
-          timerRef.current = setInterval(() => setCallTimer(t => t+1), 1000);
-        } catch {}
-      }),
-      socket.on('ICE_CANDIDATE', async (data) => {
-        if (!data.candidate) return;
-        if (pc.current && remoteSet.current) {
-          try { await pc.current.addIceCandidate(new RTCIceCandidate(data.candidate)); } catch {}
-        } else {
-          iceBuf.current.push(data.candidate);
-        }
-      }),
-      socket.on('CALL_REJECT', () => { alert('Call was declined.'); cleanup(); }),
-      socket.on('CALL_ERROR', (d) => { alert(d.message || 'Calls are only allowed between friends.'); cleanup(); }),
-      socket.on('CALL_END', () => cleanup()),
-    ];
-    return () => offs.forEach(o => o());
-  }, [cleanup, flushIce]);
-
-  return { callState, localVideoStream, remoteStream, isMuted, isCamOff, callTimer, startCall, acceptCall, rejectCall, endCall, toggleMute, toggleCam };
-}
-
-// ─────────────────────────────────────────────
-// Call Modal
-// ─────────────────────────────────────────────
-function CallModal({ callState, localVideoStream, remoteStream, isMuted, isCamOff, callTimer, onAccept, onReject, onEnd, onToggleMute, onToggleCam }) {
-  const localRef  = useRef(null);
-  const remoteRef = useRef(null);
-  const audioRef  = useRef(null);
-
-  useEffect(() => {
-    if (localRef.current && localVideoStream) {
-      localRef.current.srcObject = localVideoStream;
-      localRef.current.play().catch(() => {});
-    }
-  }, [localVideoStream, callState.status]);
-
-  useEffect(() => {
-    if (!remoteStream) return;
-    if (audioRef.current) { audioRef.current.srcObject = remoteStream; audioRef.current.play().catch(() => {}); }
-    if (remoteRef.current) { remoteRef.current.srcObject = remoteStream; remoteRef.current.play().catch(() => {}); }
-  }, [remoteStream, callState.status]);
-
-  if (callState.status === 'idle') return null;
-  const isVideo  = callState.type === 'video';
-  const isActive = callState.status === 'active';
-  const showVideo = isVideo && isActive;
-
-  return (
-    <div className="call-modal">
-      <div className={`call-inner ${showVideo ? 'video-mode' : ''}`}>
-        <audio ref={audioRef} autoPlay playsInline style={{ display:'none' }} />
-        <div className="video-stage" style={{ display: showVideo ? 'block' : 'none' }}>
-          <video ref={remoteRef} autoPlay playsInline className="video-remote"
-            style={{ width:'100%', height:'100%', objectFit:'cover', background:'#000' }} />
-          <video ref={localRef} autoPlay playsInline muted className="video-local"
-            style={{ display: localVideoStream ? 'block' : 'none' }} />
-        </div>
-        {!showVideo && (
-          <div className="call-info">
-            <div className="call-avatar-ring">
-              <Avatar name={callState.target || callState.from} size={72} />
-              {callState.status !== 'active' && (
-                <><div className="ring r1" /><div className="ring r2" /><div className="ring r3" /></>
-              )}
-            </div>
-            <p className="call-name">{callState.target || callState.from}</p>
-            <p className="call-status">
-              {callState.status === 'calling'  && `Calling… ${isVideo ? '📹' : '📞'}`}
-              {callState.status === 'incoming' && `Incoming ${isVideo ? 'video' : 'voice'} call`}
-              {callState.status === 'active'   && <span className="call-timer-text">{fmtDuration(callTimer)}</span>}
-            </p>
-          </div>
-        )}
-        {showVideo && (
-          <div className="call-overlay-info">
-            <span className="call-timer-badge">{fmtDuration(callTimer)}</span>
-          </div>
-        )}
-        <div className="call-controls">
-          {callState.status === 'incoming' ? (
-            <>
-              <button className="call-ctrl reject" onClick={onReject} title="Decline">✕</button>
-              <button className="call-ctrl accept" onClick={onAccept} title="Accept">✓</button>
-            </>
-          ) : (
-            <>
-              <button className={`call-ctrl mute-btn ${isMuted?'active':''}`} onClick={onToggleMute} title={isMuted?'Unmute':'Mute'}>
-                {isMuted ? '🔇' : '🎙️'}
-              </button>
-              {isVideo && (
-                <button className={`call-ctrl cam-btn ${isCamOff?'active':''}`} onClick={onToggleCam} title={isCamOff?'Cam on':'Cam off'}>
-                  {isCamOff ? '📷✕' : '📹'}
-                </button>
-              )}
-              <button className="call-ctrl end" onClick={onEnd} title="End call">📵</button>
-            </>
-          )}
-        </div>
       </div>
     </div>
   );
@@ -561,9 +285,11 @@ export default function ChatRoom({
   }, []);
 
   const {
-    callState, localVideoStream, remoteStream, isMuted, isCamOff, callTimer,
-    startCall, acceptCall, rejectCall, endCall, toggleMute, toggleCam,
-  } = useWebRTC(room);
+    callState, localVideoStream, remoteStreams, peerMedia,
+    isMuted, isCamOff, callTimer,
+    minimized, setMinimized, showAddModal, setShowAddModal,
+    startCall, addParticipant, acceptCall, rejectCall, endCall, toggleMute, toggleCam,
+  } = useGroupWebRTC(room, username, showToast);
 
   // Helper to decrypt a DM payload
   const decryptDmItem = useCallback(async (d, peerUsername) => {
@@ -1050,7 +776,13 @@ export default function ChatRoom({
       if (!friendNamesSet.has(activeChat.peer)) {
         return showToast('📞 Audio/Video call sirf friends ke saath allowed hai! Pehle friend banayein.');
       }
+      if (callState.status !== 'idle' && callState.callId) {
+        return addParticipant(activeChat.peer);
+      }
       return startCall(activeChat.peer, callType);
+    }
+    if (callState.status !== 'idle' && callState.callId) {
+      return setShowAddModal(true);
     }
     if (!roomFriends.length) {
       return showToast('📞 Audio/Video call sirf friends ke saath allowed hai! Room me abhi koi friend nahi hai.');
@@ -1098,10 +830,26 @@ export default function ChatRoom({
 
   return (
     <div className="chatroom">
-      <CallModal
-        callState={callState} localVideoStream={localVideoStream} remoteStream={remoteStream}
-        isMuted={isMuted} isCamOff={isCamOff} callTimer={callTimer}
-        onAccept={acceptCall} onReject={rejectCall} onEnd={endCall} onToggleMute={toggleMute} onToggleCam={toggleCam}
+      <GroupCallOverlay
+        myUsername={username}
+        friends={friends}
+        callState={callState}
+        localVideoStream={localVideoStream}
+        remoteStreams={remoteStreams}
+        peerMedia={peerMedia}
+        isMuted={isMuted}
+        isCamOff={isCamOff}
+        callTimer={callTimer}
+        minimized={minimized}
+        setMinimized={setMinimized}
+        showAddModal={showAddModal}
+        setShowAddModal={setShowAddModal}
+        onAccept={acceptCall}
+        onReject={rejectCall}
+        onEnd={endCall}
+        onToggleMute={toggleMute}
+        onToggleCam={toggleCam}
+        onAddParticipant={addParticipant}
       />
 
       {toast && <div className="chat-toast">{toast}</div>}

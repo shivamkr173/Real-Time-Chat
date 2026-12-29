@@ -1,0 +1,1241 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import socket from './socket';
+import './GroupCall.css';
+
+const ICE_CONFIG = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+  ],
+  iceCandidatePoolSize: 10,
+};
+
+const COLORS = ['#00d4ff', '#ff6b6b', '#ffd93d', '#6bcb77', '#c77dff', '#ff9f43', '#48dbfb', '#ff6b81', '#a8edea'];
+function getColor(name = '') {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = name.charCodeAt(i) + ((h << 5) - h);
+  return COLORS[Math.abs(h) % COLORS.length];
+}
+function fmtDuration(s) {
+  const m = Math.floor(s / 60);
+  const sec = s % 60;
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    return `${h}:${String(m % 60).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  }
+  return `${m}:${String(sec).padStart(2, '0')}`;
+}
+
+function CallAvatar({ name = '?', size = 64, src = null }) {
+  const c = getColor(name);
+  if (src) {
+    return (
+      <img
+        src={src}
+        alt={name}
+        className="gc-avatar"
+        style={{ width: size, height: size, border: `2.5px solid ${c}`, objectFit: 'cover' }}
+      />
+    );
+  }
+  return (
+    <div
+      className="gc-avatar"
+      style={{
+        width: size,
+        height: size,
+        background: c + '28',
+        border: `2.5px solid ${c}`,
+        color: c,
+        fontSize: Math.max(14, size * 0.4),
+      }}
+    >
+      {(name[0] || '?').toUpperCase()}
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+// SVG Icons (WhatsApp-style crisp icons)
+// ─────────────────────────────────────────────
+const MicIcon = ({ muted }) => muted ? (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <line x1="1" y1="1" x2="23" y2="23" />
+    <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
+    <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23" />
+    <line x1="12" y1="19" x2="12" y2="23" />
+    <line x1="8" y1="23" x2="16" y2="23" />
+  </svg>
+) : (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+    <line x1="12" y1="19" x2="12" y2="23" />
+    <line x1="8" y1="23" x2="16" y2="23" />
+  </svg>
+);
+
+const CamIcon = ({ off }) => off ? (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10" />
+    <line x1="1" y1="1" x2="23" y2="23" />
+  </svg>
+) : (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <polygon points="23 7 16 12 23 17 23 7" />
+    <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+  </svg>
+);
+
+const PhoneOffIcon = () => (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91" />
+    <line x1="23" y1="1" x2="1" y2="23" />
+  </svg>
+);
+
+const PhoneAcceptIcon = () => (
+  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
+  </svg>
+);
+
+const AddPersonIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+    <circle cx="8.5" cy="7" r="4" />
+    <line x1="20" y1="8" x2="20" y2="14" />
+    <line x1="23" y1="11" x2="17" y2="11" />
+  </svg>
+);
+
+const MinimizeIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <polyline points="4 14 10 14 10 20" />
+    <polyline points="20 10 14 10 14 4" />
+    <line x1="14" y1="10" x2="21" y2="3" />
+    <line x1="3" y1="21" x2="10" y2="14" />
+  </svg>
+);
+
+const ExpandIcon = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <polyline points="15 3 21 3 21 9" />
+    <polyline points="9 21 3 21 3 15" />
+    <line x1="21" y1="3" x2="14" y2="10" />
+    <line x1="3" y1="21" x2="10" y2="14" />
+  </svg>
+);
+
+const ChatBubbleIcon = () => (
+  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+  </svg>
+);
+
+// ─────────────────────────────────────────────
+// Group WebRTC Hook (WhatsApp-style Mesh)
+// ─────────────────────────────────────────────
+export function useGroupWebRTC(room, myUsername, showToast) {
+  const pcsRef = useRef(new Map());          // Map<peerUsername, RTCPeerConnection>
+  const iceBufRef = useRef(new Map());       // Map<peerUsername, RTCIceCandidateInit[]>
+  const remoteSetRef = useRef(new Map());    // Map<peerUsername, boolean>
+  const remoteTracksRef = useRef(new Map()); // Map<peerUsername, MediaStreamTrack[]>
+  const localStreamRef = useRef(null);
+  const pendingIncomingRef = useRef(null);
+  const callIdRef = useRef(null);
+  const callTypeRef = useRef('audio');
+  const timerRef = useRef(null);
+  const mutedRef = useRef(false);
+  const camOffRef = useRef(false);
+  const toastRef = useRef(showToast);
+  toastRef.current = showToast;
+  const myUsernameRef = useRef(myUsername);
+  myUsernameRef.current = myUsername;
+
+  const [callState, setCallState] = useState({
+    status: 'idle', // idle | calling | incoming | active
+    callId: null,
+    type: 'audio',
+    from: null,
+    target: null,
+    participants: [],
+    invited: [],
+    participantProfiles: {},
+    isGroupAdd: false,
+  });
+  const [localVideoStream, setLocalVideoStream] = useState(null);
+  const [remoteStreams, setRemoteStreams] = useState({}); // { [peer]: MediaStream }
+  const [peerMedia, setPeerMedia] = useState({});         // { [peer]: { muted, camOff } }
+  const [isMuted, setIsMuted] = useState(false);
+  const [isCamOff, setIsCamOff] = useState(false);
+  const [callTimer, setCallTimer] = useState(0);
+  const [minimized, setMinimized] = useState(false);
+  const [showAddModal, setShowAddModal] = useState(false);
+
+  const notify = useCallback((msg) => {
+    if (toastRef.current) toastRef.current(msg);
+  }, []);
+
+  const ensureTimerRunning = useCallback(() => {
+    if (timerRef.current) return;
+    timerRef.current = setInterval(() => setCallTimer((t) => t + 1), 1000);
+  }, []);
+
+  const closePeer = useCallback((peer) => {
+    const conn = pcsRef.current.get(peer);
+    if (conn) {
+      try { conn.onicecandidate = null; conn.ontrack = null; conn.onconnectionstatechange = null; conn.close(); } catch {}
+      pcsRef.current.delete(peer);
+    }
+    iceBufRef.current.delete(peer);
+    remoteSetRef.current.delete(peer);
+    remoteTracksRef.current.delete(peer);
+    setRemoteStreams((prev) => {
+      if (!(peer in prev)) return prev;
+      const next = { ...prev };
+      delete next[peer];
+      return next;
+    });
+    setPeerMedia((prev) => {
+      if (!(peer in prev)) return prev;
+      const next = { ...prev };
+      delete next[peer];
+      return next;
+    });
+  }, []);
+
+  const cleanup = useCallback(() => {
+    clearInterval(timerRef.current);
+    timerRef.current = null;
+    setCallTimer(0);
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+      localStreamRef.current = null;
+    }
+    for (const [, conn] of pcsRef.current.entries()) {
+      try { conn.onicecandidate = null; conn.ontrack = null; conn.onconnectionstatechange = null; conn.close(); } catch {}
+    }
+    pcsRef.current.clear();
+    iceBufRef.current.clear();
+    remoteSetRef.current.clear();
+    remoteTracksRef.current.clear();
+    pendingIncomingRef.current = null;
+    callIdRef.current = null;
+    mutedRef.current = false;
+    camOffRef.current = false;
+    setLocalVideoStream(null);
+    setRemoteStreams({});
+    setPeerMedia({});
+    setIsMuted(false);
+    setIsCamOff(false);
+    setMinimized(false);
+    setShowAddModal(false);
+    setCallState({
+      status: 'idle',
+      callId: null,
+      type: 'audio',
+      from: null,
+      target: null,
+      participants: [],
+      invited: [],
+      participantProfiles: {},
+      isGroupAdd: false,
+    });
+  }, []);
+
+  const flushIceFor = useCallback(async (peer) => {
+    const conn = pcsRef.current.get(peer);
+    const list = iceBufRef.current.get(peer) || [];
+    if (!conn || !list.length) return;
+    iceBufRef.current.set(peer, []);
+    for (const c of list) {
+      try { await conn.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+    }
+  }, []);
+
+  const getOrCreatePC = useCallback((peer, callId) => {
+    let conn = pcsRef.current.get(peer);
+    if (conn) return conn;
+
+    conn = new RTCPeerConnection(ICE_CONFIG);
+
+    conn.onicecandidate = (e) => {
+      if (e.candidate) {
+        socket.send({
+          type: 'ICE_CANDIDATE',
+          callId: callId || callIdRef.current,
+          target: peer,
+          candidate: e.candidate.toJSON(),
+          room,
+        });
+      }
+    };
+
+    conn.ontrack = (e) => {
+      const existing = remoteTracksRef.current.get(peer) || [];
+      const incomingTracks = e.streams?.[0]?.getTracks?.()?.length
+        ? e.streams[0].getTracks()
+        : (e.track ? [e.track] : []);
+      let changed = false;
+      for (const t of incomingTracks) {
+        if (!existing.some((x) => x.id === t.id)) {
+          existing.push(t);
+          changed = true;
+        }
+      }
+      if (changed || !remoteTracksRef.current.has(peer)) {
+        remoteTracksRef.current.set(peer, existing);
+        const freshStream = new MediaStream(existing);
+        setRemoteStreams((prev) => ({ ...prev, [peer]: freshStream }));
+      }
+    };
+
+    conn.onconnectionstatechange = () => {
+      if (conn.connectionState === 'connected') {
+        ensureTimerRunning();
+      } else if (conn.connectionState === 'failed') {
+        closePeer(peer);
+      }
+    };
+
+    if (localStreamRef.current) {
+      const existingTrackIds = new Set(conn.getSenders().map((s) => s.track?.id).filter(Boolean));
+      localStreamRef.current.getTracks().forEach((t) => {
+        if (!existingTrackIds.has(t.id)) {
+          conn.addTrack(t, localStreamRef.current);
+        }
+      });
+    }
+
+    pcsRef.current.set(peer, conn);
+    return conn;
+  }, [closePeer, ensureTimerRunning, room]);
+
+  const sendMediaState = useCallback((muted, camOff) => {
+    if (!callIdRef.current) return;
+    socket.send({
+      type: 'CALL_MEDIA_STATE',
+      callId: callIdRef.current,
+      muted,
+      camOff,
+    });
+  }, []);
+
+  const acquireMedia = useCallback(async (callType) => {
+    const constraints = {
+      audio: { echoCancellation: true, noiseSuppression: true, sampleRate: 48000 },
+      video: callType === 'video' ? { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } } : false,
+    };
+    return navigator.mediaDevices.getUserMedia(constraints);
+  }, []);
+
+  const addParticipant = useCallback((target) => {
+    if (!target) return;
+    if (!callIdRef.current) {
+      notify('Wait for the call to start before adding more friends.');
+      return;
+    }
+    socket.send({
+      type: 'CALL_INVITE',
+      callId: callIdRef.current,
+      target,
+      callType: callTypeRef.current,
+      room,
+    });
+    notify(`📞 Calling ${target} to join...`);
+  }, [notify, room]);
+
+  const startCall = useCallback(async (target, callType = 'audio') => {
+    if (!target) return;
+    // If already in a call, add this friend to the ongoing call!
+    if (callIdRef.current) {
+      addParticipant(target);
+      return;
+    }
+    try {
+      callTypeRef.current = callType === 'video' ? 'video' : 'audio';
+      const stream = await acquireMedia(callTypeRef.current);
+      localStreamRef.current = stream;
+      setLocalVideoStream(stream);
+      setIsMuted(false);
+      setIsCamOff(false);
+      mutedRef.current = false;
+      camOffRef.current = false;
+      setMinimized(false);
+
+      socket.send({
+        type: 'CALL_INVITE',
+        target,
+        callType: callTypeRef.current,
+        room,
+      });
+
+      setCallState({
+        status: 'calling',
+        callId: null,
+        type: callTypeRef.current,
+        from: myUsernameRef.current,
+        target,
+        participants: [myUsernameRef.current],
+        invited: [target],
+        participantProfiles: {},
+        isGroupAdd: false,
+      });
+    } catch (err) {
+      notify('Mic/Camera access failed: ' + err.message);
+      cleanup();
+    }
+  }, [acquireMedia, addParticipant, cleanup, notify, room]);
+
+  const acceptCall = useCallback(async () => {
+    const incoming = pendingIncomingRef.current;
+    if (!incoming) return;
+    try {
+      callTypeRef.current = incoming.callType === 'video' ? 'video' : 'audio';
+      callIdRef.current = incoming.callId;
+      const stream = await acquireMedia(callTypeRef.current);
+      localStreamRef.current = stream;
+      setLocalVideoStream(stream);
+      setIsMuted(false);
+      setIsCamOff(false);
+      mutedRef.current = false;
+      camOffRef.current = false;
+      setMinimized(false);
+
+      socket.send({ type: 'CALL_JOIN', callId: incoming.callId });
+    } catch (err) {
+      notify('Mic/Camera access failed: ' + err.message);
+      socket.send({ type: 'CALL_DECLINE', callId: incoming.callId });
+      cleanup();
+    }
+  }, [acquireMedia, cleanup, notify]);
+
+  const rejectCall = useCallback(() => {
+    const incoming = pendingIncomingRef.current;
+    if (incoming?.callId) {
+      socket.send({ type: 'CALL_DECLINE', callId: incoming.callId });
+    }
+    cleanup();
+  }, [cleanup]);
+
+  const endCall = useCallback(() => {
+    if (callIdRef.current) {
+      socket.send({ type: 'CALL_LEAVE', callId: callIdRef.current });
+    } else if (pendingIncomingRef.current?.callId) {
+      socket.send({ type: 'CALL_DECLINE', callId: pendingIncomingRef.current.callId });
+    }
+    cleanup();
+  }, [cleanup]);
+
+  const toggleMute = useCallback(() => {
+    if (!localStreamRef.current) return;
+    const nextMuted = !mutedRef.current;
+    localStreamRef.current.getAudioTracks().forEach((t) => { t.enabled = !nextMuted; });
+    mutedRef.current = nextMuted;
+    setIsMuted(nextMuted);
+    sendMediaState(nextMuted, camOffRef.current);
+  }, [sendMediaState]);
+
+  const toggleCam = useCallback(() => {
+    if (!localStreamRef.current) return;
+    const nextCamOff = !camOffRef.current;
+    localStreamRef.current.getVideoTracks().forEach((t) => { t.enabled = !nextCamOff; });
+    camOffRef.current = nextCamOff;
+    setIsCamOff(nextCamOff);
+    sendMediaState(mutedRef.current, nextCamOff);
+  }, [sendMediaState]);
+
+  useEffect(() => {
+    const offs = [
+      socket.on('CALL_CREATED', (data) => {
+        callIdRef.current = data.callId;
+        callTypeRef.current = data.callType;
+        setCallState((prev) => ({
+          ...prev,
+          status: 'calling',
+          callId: data.callId,
+          type: data.callType,
+          participants: data.participants || [],
+          invited: data.invited || [],
+          participantProfiles: { ...(prev.participantProfiles || {}), ...(data.participantProfiles || {}) },
+        }));
+      }),
+
+      socket.on('CALL_INVITED', (data) => {
+        if (callIdRef.current && data.callId !== callIdRef.current) return;
+        setCallState((prev) => ({
+          ...prev,
+          participants: data.participants || prev.participants,
+          invited: data.invited || prev.invited,
+          participantProfiles: { ...(prev.participantProfiles || {}), ...(data.participantProfiles || {}) },
+        }));
+        if (data.by && data.by !== myUsernameRef.current) {
+          notify(`${data.by} is adding ${data.target} to the call...`);
+        }
+      }),
+
+      socket.on('CALL_INCOMING', (data) => {
+        // Ignore if already actively in another call
+        if (callIdRef.current && callIdRef.current !== data.callId) {
+          socket.send({ type: 'CALL_DECLINE', callId: data.callId });
+          return;
+        }
+        pendingIncomingRef.current = data;
+        setMinimized(false);
+        setCallState({
+          status: 'incoming',
+          callId: data.callId,
+          type: data.callType === 'video' ? 'video' : 'audio',
+          from: data.from,
+          target: null,
+          participants: data.participants || [data.from],
+          invited: data.invited || [],
+          participantProfiles: data.participantProfiles || {},
+          isGroupAdd: Boolean(data.isGroupAdd),
+        });
+      }),
+
+      socket.on('CALL_JOINED', async (data) => {
+        callIdRef.current = data.callId;
+        callTypeRef.current = data.callType;
+        pendingIncomingRef.current = null;
+        setCallState({
+          status: 'active',
+          callId: data.callId,
+          type: data.callType,
+          from: null,
+          target: null,
+          participants: data.participants || [],
+          invited: data.invited || [],
+          participantProfiles: data.participantProfiles || {},
+          isGroupAdd: (data.participants || []).length > 2,
+        });
+        ensureTimerRunning();
+        sendMediaState(mutedRef.current, camOffRef.current);
+
+        // Newly joined peer sends CALL_OFFER to EVERY existing participant (collision-free!)
+        for (const peer of data.existingParticipants || []) {
+          try {
+            const conn = getOrCreatePC(peer, data.callId);
+            const offer = await conn.createOffer({
+              offerToReceiveAudio: true,
+              offerToReceiveVideo: data.callType === 'video',
+            });
+            await conn.setLocalDescription(offer);
+            socket.send({
+              type: 'CALL_OFFER',
+              callId: data.callId,
+              target: peer,
+              offer: conn.localDescription.toJSON(),
+              callType: data.callType,
+            });
+          } catch (err) {
+            notify(`Failed connecting to ${peer}`);
+          }
+        }
+      }),
+
+      socket.on('CALL_PARTICIPANT_JOINED', (data) => {
+        if (callIdRef.current && data.callId !== callIdRef.current) return;
+        setCallState((prev) => ({
+          ...prev,
+          status: 'active',
+          participants: data.participants || prev.participants,
+          invited: data.invited || prev.invited,
+          participantProfiles: { ...(prev.participantProfiles || {}), ...(data.participantProfiles || {}) },
+        }));
+        ensureTimerRunning();
+        if (data.username !== myUsernameRef.current) {
+          notify(`🎉 ${data.username} joined the call`);
+        }
+      }),
+
+      socket.on('CALL_OFFER', async (data) => {
+        if (!data.from || !data.offer) return;
+        if (data.callId && callIdRef.current && data.callId !== callIdRef.current) return;
+        try {
+          const cid = data.callId || callIdRef.current;
+          const conn = getOrCreatePC(data.from, cid);
+          await conn.setRemoteDescription(new RTCSessionDescription(data.offer));
+          remoteSetRef.current.set(data.from, true);
+          await flushIceFor(data.from);
+          const answer = await conn.createAnswer();
+          await conn.setLocalDescription(answer);
+          socket.send({
+            type: 'CALL_ANSWER',
+            callId: cid,
+            target: data.from,
+            answer: conn.localDescription.toJSON(),
+          });
+          setCallState((prev) => (prev.status === 'idle' ? prev : { ...prev, status: 'active' }));
+          ensureTimerRunning();
+          sendMediaState(mutedRef.current, camOffRef.current);
+        } catch (err) {
+          notify(`Could not answer peer ${data.from}`);
+        }
+      }),
+
+      socket.on('CALL_ANSWER', async (data) => {
+        if (!data.from || !data.answer) return;
+        if (data.callId && callIdRef.current && data.callId !== callIdRef.current) return;
+        const conn = pcsRef.current.get(data.from);
+        if (!conn) return;
+        try {
+          await conn.setRemoteDescription(new RTCSessionDescription(data.answer));
+          remoteSetRef.current.set(data.from, true);
+          await flushIceFor(data.from);
+          setCallState((prev) => ({ ...prev, status: 'active' }));
+          ensureTimerRunning();
+          sendMediaState(mutedRef.current, camOffRef.current);
+        } catch {}
+      }),
+
+      socket.on('ICE_CANDIDATE', async (data) => {
+        if (!data.candidate || !data.from) return;
+        if (data.callId && callIdRef.current && data.callId !== callIdRef.current) return;
+        const conn = pcsRef.current.get(data.from);
+        if (conn && remoteSetRef.current.get(data.from)) {
+          try { await conn.addIceCandidate(new RTCIceCandidate(data.candidate)); } catch {}
+        } else {
+          const arr = iceBufRef.current.get(data.from) || [];
+          arr.push(data.candidate);
+          iceBufRef.current.set(data.from, arr);
+        }
+      }),
+
+      socket.on('CALL_MEDIA_STATE', (data) => {
+        if (!data.username) return;
+        if (data.callId && callIdRef.current && data.callId !== callIdRef.current) return;
+        setPeerMedia((prev) => ({
+          ...prev,
+          [data.username]: { muted: Boolean(data.muted), camOff: Boolean(data.camOff) },
+        }));
+      }),
+
+      socket.on('CALL_PARTICIPANT_LEFT', (data) => {
+        if (callIdRef.current && data.callId !== callIdRef.current) return;
+        closePeer(data.username);
+        setCallState((prev) => ({
+          ...prev,
+          participants: data.participants || prev.participants.filter((u) => u !== data.username),
+          invited: data.invited || prev.invited,
+        }));
+        notify(`${data.username} left the call`);
+      }),
+
+      socket.on('CALL_DECLINED', (data) => {
+        if (callIdRef.current && data.callId !== callIdRef.current) return;
+        setCallState((prev) => ({
+          ...prev,
+          invited: data.invited || prev.invited.filter((u) => u !== data.username),
+          participants: data.participants || prev.participants,
+        }));
+        if (data.reason === 'no_answer') {
+          notify(`${data.username} didn't answer`);
+        } else if (data.reason === 'disconnected') {
+          notify(`${data.username} went offline`);
+        } else {
+          notify(`${data.username} declined the call`);
+        }
+      }),
+
+      socket.on('CALL_CANCELLED', (data) => {
+        if (pendingIncomingRef.current?.callId === data.callId || callIdRef.current === data.callId) {
+          if (data.reason === 'missed') notify('Missed call');
+          cleanup();
+        }
+      }),
+
+      socket.on('CALL_ENDED', (data) => {
+        if (callIdRef.current && data.callId && data.callId !== callIdRef.current) return;
+        if (data.reason === 'declined') notify('Call was declined');
+        else if (data.reason === 'no_answer') notify('No answer');
+        else notify('Call ended');
+        cleanup();
+      }),
+
+      socket.on('CALL_ERROR', (data) => {
+        notify(data.message || 'Call error');
+        if (data.fatal) cleanup();
+      }),
+    ];
+    return () => offs.forEach((o) => o());
+  }, [cleanup, closePeer, ensureTimerRunning, flushIceFor, getOrCreatePC, notify, sendMediaState]);
+
+  return {
+    callState,
+    localVideoStream,
+    remoteStreams,
+    peerMedia,
+    isMuted,
+    isCamOff,
+    callTimer,
+    minimized,
+    setMinimized,
+    showAddModal,
+    setShowAddModal,
+    startCall,
+    addParticipant,
+    acceptCall,
+    rejectCall,
+    endCall,
+    toggleMute,
+    toggleCam,
+  };
+}
+
+// ─────────────────────────────────────────────
+// Individual Video / Audio Tile
+// ─────────────────────────────────────────────
+function VideoTile({ name, profile, stream, isLocal = false, isVideoCall = true, muted = false, camOff = false, mini = false }) {
+  const videoRef = useRef(null);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (stream && !camOff) {
+      el.srcObject = stream;
+      el.play().catch(() => {});
+    } else {
+      el.srcObject = null;
+    }
+  }, [stream, camOff, mini]);
+
+  const hasVideoTrack = Boolean(stream && stream.getVideoTracks && stream.getVideoTracks().length > 0 && !camOff);
+  const showVideo = isVideoCall && hasVideoTrack;
+  const label = isLocal ? 'You' : (profile?.displayName || name);
+
+  return (
+    <div className={`gc-tile ${isLocal ? 'is-local' : ''} ${mini ? 'is-mini' : ''}`}>
+      {showVideo ? (
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          className={`gc-video ${isLocal ? 'mirror' : ''}`}
+        />
+      ) : (
+        <div className="gc-tile-fallback">
+          <CallAvatar name={name} src={profile?.avatar} size={mini ? 38 : 66} />
+          {!mini && camOff && isVideoCall && <span className="gc-cam-off-tag">Camera off</span>}
+        </div>
+      )}
+      <div className="gc-tile-label">
+        <span>{label}</span>
+        {muted && <span className="gc-muted-dot" title="Muted">🔇</span>}
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+// Persistent Hidden Audio Track Player
+// (Ensures audio never interrupts when minimizing/expanding)
+// ─────────────────────────────────────────────
+function PeerAudioElement({ stream }) {
+  const audioRef = useRef(null);
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (stream) {
+      el.srcObject = stream;
+      el.play().catch(() => {});
+    } else {
+      el.srcObject = null;
+    }
+  }, [stream]);
+  return <audio ref={audioRef} autoPlay playsInline style={{ display: 'none' }} />;
+}
+
+// ─────────────────────────────────────────────
+// Add Friend To Ongoing Call Modal
+// ─────────────────────────────────────────────
+function AddToCallModal({ friends = [], participants = [], invited = [], onInvite, onClose }) {
+  const [query, setQuery] = useState('');
+  const inCallSet = new Set(participants);
+  const invitedSet = new Set(invited);
+
+  const filtered = friends
+    .filter((f) => {
+      if (!query.trim()) return true;
+      const q = query.trim().toLowerCase();
+      return (
+        (f.username || '').toLowerCase().includes(q) ||
+        (f.name || f.displayName || '').toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)));
+
+  return (
+    <div className="gc-add-backdrop" onClick={onClose}>
+      <div className="gc-add-card" onClick={(e) => e.stopPropagation()}>
+        <div className="gc-add-hdr">
+          <div>
+            <h3>Add Friend to Call</h3>
+            <p>Apna koi bhi online friend add karo — zaroori nahi wo dusre members ka bhi friend ho.</p>
+          </div>
+          <button className="gc-add-close" onClick={onClose} title="Close">✕</button>
+        </div>
+
+        <input
+          className="gc-add-search"
+          placeholder="Search your friends..."
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          autoFocus
+        />
+
+        <div className="gc-add-list">
+          {filtered.length === 0 && (
+            <div className="gc-add-empty">No friends found. Add friends first from the Friends tab!</div>
+          )}
+          {filtered.map((f) => {
+            const isIn = inCallSet.has(f.username);
+            const isRinging = invitedSet.has(f.username);
+            return (
+              <div key={f.username} className="gc-add-item">
+                <div className="gc-add-user">
+                  <div className="gc-add-avatar-wrap">
+                    <CallAvatar name={f.username} src={f.avatarUrl || f.avatar} size={38} />
+                    <span className={`gc-presence-dot ${f.online ? 'on' : ''}`} />
+                  </div>
+                  <div>
+                    <div className="gc-add-name">{f.name || f.displayName || f.username}</div>
+                    <div className="gc-add-sub">
+                      @{f.username} · {f.online ? 'Online' : 'Offline'}
+                    </div>
+                  </div>
+                </div>
+                {isIn ? (
+                  <span className="gc-status-pill in">In call</span>
+                ) : isRinging ? (
+                  <span className="gc-status-pill ring">Ringing…</span>
+                ) : (
+                  <button
+                    className="gc-add-btn"
+                    disabled={!f.online}
+                    onClick={() => onInvite(f.username)}
+                  >
+                    + Add
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+// Main Group Call Overlay (Full + Minimized PiP)
+// ─────────────────────────────────────────────
+export function GroupCallOverlay({
+  myUsername,
+  friends,
+  callState,
+  localVideoStream,
+  remoteStreams,
+  peerMedia,
+  isMuted,
+  isCamOff,
+  callTimer,
+  minimized,
+  setMinimized,
+  showAddModal,
+  setShowAddModal,
+  onAccept,
+  onReject,
+  onEnd,
+  onToggleMute,
+  onToggleCam,
+  onAddParticipant,
+}) {
+  // Draggable position for minimized PiP card
+  const [pipPos, setPipPos] = useState(null); // { right, bottom } | null
+  const dragRef = useRef(null);
+
+  const onPipPointerDown = (e) => {
+    if (e.target.closest('button')) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origRight: window.innerWidth - rect.right,
+      origBottom: window.innerHeight - rect.bottom,
+    };
+    const onMove = (ev) => {
+      if (!dragRef.current) return;
+      const dx = ev.clientX - dragRef.current.startX;
+      const dy = ev.clientY - dragRef.current.startY;
+      const nextRight = Math.max(10, Math.min(window.innerWidth - rect.width - 10, dragRef.current.origRight - dx));
+      const nextBottom = Math.max(10, Math.min(window.innerHeight - rect.height - 10, dragRef.current.origBottom - dy));
+      setPipPos({ right: nextRight, bottom: nextBottom });
+    };
+    const onUp = () => {
+      dragRef.current = null;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  if (callState.status === 'idle') return null;
+
+  const isVideo = callState.type === 'video';
+  const isActive = callState.status === 'active';
+  const isIncoming = callState.status === 'incoming';
+  const profiles = callState.participantProfiles || {};
+  const remotePeers = (callState.participants || []).filter((u) => u !== myUsername);
+  const invitedList = callState.invited || [];
+  const totalCount = Math.max(1, (callState.participants || []).length);
+  const isGroup = remotePeers.length >= 2 || (isIncoming && (callState.participants || []).length >= 2);
+  const gridCount = 1 + remotePeers.length; // self + remotes
+
+  const callTitle = (() => {
+    if (isIncoming) {
+      const fromName = profiles[callState.from]?.displayName || callState.from;
+      if (callState.isGroupAdd && (callState.participants || []).length > 1) {
+        return `${fromName} invited you to a group call`;
+      }
+      return fromName;
+    }
+    if (remotePeers.length === 0) {
+      const firstInv = invitedList[0] || callState.target;
+      return profiles[firstInv]?.displayName || firstInv || 'Calling…';
+    }
+    if (remotePeers.length === 1) {
+      return profiles[remotePeers[0]]?.displayName || remotePeers[0];
+    }
+    return `Group Call (${totalCount})`;
+  })();
+
+  const subStatus = (() => {
+    if (isIncoming) {
+      const others = (callState.participants || []).filter((u) => u !== callState.from);
+      if (others.length) {
+        return `With ${others.map((u) => profiles[u]?.displayName || u).join(', ')}`;
+      }
+      return `Incoming ${isVideo ? 'video' : 'voice'} call`;
+    }
+    if (callState.status === 'calling') {
+      return invitedList.length ? `Ringing ${invitedList.join(', ')}…` : 'Calling…';
+    }
+    if (invitedList.length) {
+      return `${fmtDuration(callTimer)} · Ringing ${invitedList.join(', ')}…`;
+    }
+    return fmtDuration(callTimer);
+  })();
+
+  return (
+    <>
+      {/* Persistent audio elements stay mounted whether expanded or minimized */}
+      <div style={{ display: 'none' }}>
+        {Object.entries(remoteStreams).map(([peer, stream]) => (
+          <PeerAudioElement key={peer} stream={stream} />
+        ))}
+      </div>
+
+      {/* Add Friend to Call modal */}
+      {showAddModal && (
+        <AddToCallModal
+          friends={friends}
+          participants={callState.participants || []}
+          invited={invitedList}
+          onInvite={(uname) => onAddParticipant(uname)}
+          onClose={() => setShowAddModal(false)}
+        />
+      )}
+
+      {/* Minimized Floating PiP Call Window (lets user chat freely!) */}
+      {minimized && !isIncoming && (
+        <div
+          className={`gc-pip ${isVideo ? 'video' : 'audio'}`}
+          style={pipPos ? { right: pipPos.right, bottom: pipPos.bottom } : undefined}
+          onPointerDown={onPipPointerDown}
+        >
+          {isVideo ? (
+            <div className="gc-pip-preview" onClick={() => setMinimized(false)}>
+              {remotePeers.length > 0 ? (
+                <VideoTile
+                  name={remotePeers[0]}
+                  profile={profiles[remotePeers[0]]}
+                  stream={remoteStreams[remotePeers[0]]}
+                  isVideoCall={true}
+                  muted={peerMedia[remotePeers[0]]?.muted}
+                  camOff={peerMedia[remotePeers[0]]?.camOff}
+                  mini
+                />
+              ) : (
+                <VideoTile
+                  name={myUsername}
+                  stream={localVideoStream}
+                  isLocal
+                  isVideoCall={true}
+                  muted={isMuted}
+                  camOff={isCamOff}
+                  mini
+                />
+              )}
+              {remotePeers.length > 1 && (
+                <span className="gc-pip-extra">+{remotePeers.length - 1}</span>
+              )}
+            </div>
+          ) : (
+            <div className="gc-pip-audio-head" onClick={() => setMinimized(false)}>
+              <div className="gc-pip-avatars">
+                {(remotePeers.length ? remotePeers : [invitedList[0] || callState.target || myUsername]).slice(0, 3).map((u) => (
+                  <CallAvatar key={u} name={u} src={profiles[u]?.avatar} size={28} />
+                ))}
+              </div>
+              <div className="gc-pip-meta">
+                <div className="gc-pip-title">{callTitle}</div>
+                <div className="gc-pip-time">
+                  <span className="gc-live-dot" />
+                  {callState.status === 'calling' ? 'Ringing…' : fmtDuration(callTimer)}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isVideo && (
+            <div className="gc-pip-overlay-top" onClick={() => setMinimized(false)}>
+              <span className="gc-pip-timer">
+                <span className="gc-live-dot" />
+                {callState.status === 'calling' ? 'Calling…' : fmtDuration(callTimer)}
+              </span>
+              <span className="gc-pip-count">{totalCount}</span>
+            </div>
+          )}
+
+          <div className="gc-pip-actions">
+            <button className={`gc-pip-btn ${isMuted ? 'warn' : ''}`} onClick={onToggleMute} title={isMuted ? 'Unmute' : 'Mute'}>
+              <MicIcon muted={isMuted} />
+            </button>
+            {isVideo && (
+              <button className={`gc-pip-btn ${isCamOff ? 'warn' : ''}`} onClick={onToggleCam} title={isCamOff ? 'Camera On' : 'Camera Off'}>
+                <CamIcon off={isCamOff} />
+              </button>
+            )}
+            <button className="gc-pip-btn add" onClick={() => setShowAddModal(true)} title="Add friend to call">
+              <AddPersonIcon />
+            </button>
+            <button className="gc-pip-btn" onClick={() => setMinimized(false)} title="Expand call">
+              <ExpandIcon />
+            </button>
+            <button className="gc-pip-btn end" onClick={onEnd} title="End call">
+              <PhoneOffIcon />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Full WhatsApp-Style Group Call Modal */}
+      {(!minimized || isIncoming) && (
+        <div className="gc-backdrop">
+          <div className={`gc-modal ${isVideo && isActive ? 'video-active' : 'audio-mode'}`}>
+            {/* Top Header */}
+            {!isIncoming && (
+              <div className="gc-header">
+                <div className="gc-header-left">
+                  <button
+                    className="gc-hdr-btn"
+                    onClick={() => setMinimized(true)}
+                    title="Minimize & Chat"
+                  >
+                    <MinimizeIcon />
+                    <span>Chat</span>
+                  </button>
+                </div>
+                <div className="gc-header-center">
+                  <div className="gc-header-title">{callTitle}</div>
+                  <div className="gc-header-sub">
+                    {isActive && <span className="gc-live-dot" />}
+                    {subStatus}
+                  </div>
+                </div>
+                <div className="gc-header-right">
+                  <button
+                    className="gc-hdr-btn add"
+                    onClick={() => setShowAddModal(true)}
+                    title="Add friend to call"
+                  >
+                    <AddPersonIcon />
+                    <span>Add</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Main Stage */}
+            {isIncoming ? (
+              <div className="gc-incoming-stage">
+                <div className="gc-avatar-pulse">
+                  <CallAvatar name={callState.from || '?'} src={profiles[callState.from]?.avatar} size={86} />
+                  <div className="gc-ring r1" />
+                  <div className="gc-ring r2" />
+                  <div className="gc-ring r3" />
+                </div>
+                <h2 className="gc-inc-title">{callTitle}</h2>
+                <p className="gc-inc-sub">{subStatus}</p>
+                {isGroup && (
+                  <div className="gc-inc-chips">
+                    {(callState.participants || []).map((u) => (
+                      <span key={u} className="gc-inc-chip">{profiles[u]?.displayName || u}</span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : isVideo && isActive ? (
+              remotePeers.length === 1 ? (
+                /* Classic 1-on-1 WhatsApp video layout with self PiP */
+                <div className="gc-solo-stage">
+                  <VideoTile
+                    name={remotePeers[0]}
+                    profile={profiles[remotePeers[0]]}
+                    stream={remoteStreams[remotePeers[0]]}
+                    isVideoCall={true}
+                    muted={peerMedia[remotePeers[0]]?.muted}
+                    camOff={peerMedia[remotePeers[0]]?.camOff}
+                  />
+                  <div className="gc-self-pip">
+                    <VideoTile
+                      name={myUsername}
+                      stream={localVideoStream}
+                      isLocal
+                      isVideoCall={true}
+                      muted={isMuted}
+                      camOff={isCamOff}
+                    />
+                  </div>
+                </div>
+              ) : (
+                /* Group Video Grid (3, 4, 5, 6 participants!) */
+                <div className={`gc-grid count-${Math.min(gridCount, 6)}`}>
+                  {remotePeers.map((peer) => (
+                    <VideoTile
+                      key={peer}
+                      name={peer}
+                      profile={profiles[peer]}
+                      stream={remoteStreams[peer]}
+                      isVideoCall={true}
+                      muted={peerMedia[peer]?.muted}
+                      camOff={peerMedia[peer]?.camOff}
+                    />
+                  ))}
+                  <VideoTile
+                    name={myUsername}
+                    stream={localVideoStream}
+                    isLocal
+                    isVideoCall={true}
+                    muted={isMuted}
+                    camOff={isCamOff}
+                  />
+                </div>
+              )
+            ) : (
+              /* Calling state OR Group Audio Call stage */
+              <div className="gc-audio-stage">
+                <div className="gc-audio-grid">
+                  {callState.status === 'calling' && remotePeers.length === 0 ? (
+                    <div className="gc-calling-center">
+                      <div className="gc-avatar-pulse">
+                        <CallAvatar
+                          name={invitedList[0] || callState.target || '?'}
+                          src={profiles[invitedList[0] || callState.target]?.avatar}
+                          size={86}
+                        />
+                        <div className="gc-ring r1" />
+                        <div className="gc-ring r2" />
+                      </div>
+                      <p className="gc-calling-label">{subStatus}</p>
+                    </div>
+                  ) : (
+                    <>
+                      {remotePeers.map((peer) => (
+                        <div key={peer} className="gc-audio-card">
+                          <CallAvatar name={peer} src={profiles[peer]?.avatar} size={68} />
+                          <span className="gc-audio-name">{profiles[peer]?.displayName || peer}</span>
+                          {peerMedia[peer]?.muted && <span className="gc-audio-muted">Muted</span>}
+                        </div>
+                      ))}
+                      <div className="gc-audio-card is-self">
+                        <CallAvatar name={myUsername} size={68} />
+                        <span className="gc-audio-name">You</span>
+                        {isMuted && <span className="gc-audio-muted">Muted</span>}
+                      </div>
+                      {invitedList.map((inv) => (
+                        <div key={inv} className="gc-audio-card ringing">
+                          <CallAvatar name={inv} src={profiles[inv]?.avatar} size={68} />
+                          <span className="gc-audio-name">{profiles[inv]?.displayName || inv}</span>
+                          <span className="gc-audio-ringing">Ringing…</span>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Bottom Controls Bar */}
+            <div className="gc-controls">
+              {isIncoming ? (
+                <>
+                  <button className="gc-ctrl reject" onClick={onReject} title="Decline">
+                    <PhoneOffIcon />
+                  </button>
+                  <button className="gc-ctrl accept" onClick={onAccept} title="Accept">
+                    <PhoneAcceptIcon />
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    className={`gc-ctrl ${isMuted ? 'warn' : ''}`}
+                    onClick={onToggleMute}
+                    title={isMuted ? 'Unmute' : 'Mute'}
+                  >
+                    <MicIcon muted={isMuted} />
+                  </button>
+                  {isVideo && (
+                    <button
+                      className={`gc-ctrl ${isCamOff ? 'warn' : ''}`}
+                      onClick={onToggleCam}
+                      title={isCamOff ? 'Turn camera on' : 'Turn camera off'}
+                    >
+                      <CamIcon off={isCamOff} />
+                    </button>
+                  )}
+                  <button
+                    className="gc-ctrl add"
+                    onClick={() => setShowAddModal(true)}
+                    title="Add friend to this call"
+                  >
+                    <AddPersonIcon />
+                  </button>
+                  <button
+                    className="gc-ctrl chat"
+                    onClick={() => setMinimized(true)}
+                    title="Minimize & Chat"
+                  >
+                    <ChatBubbleIcon />
+                  </button>
+                  <button className="gc-ctrl end" onClick={onEnd} title="Leave / End call">
+                    <PhoneOffIcon />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

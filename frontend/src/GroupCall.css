@@ -261,16 +261,27 @@
 }
 
 .gc-video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
   background: #000;
+  transition: opacity 0.2s ease-out;
+}
+.gc-video.loading {
+  opacity: 0;
+}
+.gc-video.ready {
+  opacity: 1;
 }
 .gc-video.mirror {
   transform: scaleX(-1);
 }
 
 .gc-tile-fallback {
+  position: relative;
+  z-index: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -284,9 +295,15 @@
 .gc-cam-off-tag {
   font-size: 11.5px;
   color: #94a3b8;
-  background: rgba(0, 0, 0, 0.35);
-  padding: 2px 8px;
+  background: rgba(0, 0, 0, 0.45);
+  padding: 3px 10px;
   border-radius: 999px;
+  text-align: center;
+  max-width: 90%;
+}
+.gc-cam-off-tag.err {
+  color: #ff8b8b;
+  background: rgba(234, 56, 76, 0.2);
 }
 
 .gc-tile-label {

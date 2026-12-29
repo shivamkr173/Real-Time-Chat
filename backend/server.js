@@ -421,6 +421,7 @@ app.get('/health', (req, res) => {
     database: db.isMongoConnected() ? 'MongoDB Atlas' : 'Local JSON Fallback',
     emailConfigured: mailer.isMailConfigured(),
     mailProvider: mailer.getMailProvider(),
+    turnConfigured: Boolean(process.env.METERED_TURN_URL || process.env.TURN_URL),
   });
 });
 
@@ -973,6 +974,51 @@ app.post('/api/auth/public-key', requireAuth, async (req, res) => {
 // ─────────────────────────────────────────────
 // Rooms, User Search & Profiles
 // ─────────────────────────────────────────────
+// Fast STUN defaults (replaces dead openrelay.metered.ca) + optional TURN via env vars
+let cachedIceServers = null;
+let cachedIceAt = 0;
+const ICE_CACHE_TTL_MS = 60 * 60 * 1000;
+
+const DEFAULT_STUN_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
+app.get('/api/ice-servers', requireAuth, async (req, res) => {
+  if (cachedIceServers && Date.now() - cachedIceAt < ICE_CACHE_TTL_MS) {
+    return res.json({ iceServers: cachedIceServers, hasTurn: cachedIceServers.some((s) => String(s.urls).startsWith('turn')) });
+  }
+  const servers = [...DEFAULT_STUN_SERVERS];
+  try {
+    if (process.env.METERED_TURN_URL) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 5000);
+      const resp = await fetch(process.env.METERED_TURN_URL, { signal: ctrl.signal });
+      clearTimeout(t);
+      if (resp.ok) {
+        const list = await resp.json();
+        if (Array.isArray(list) && list.length) {
+          cachedIceServers = list;
+          cachedIceAt = Date.now();
+          return res.json({ iceServers: list, hasTurn: list.some((s) => String(s.urls).startsWith('turn')) });
+        }
+      }
+    } else if (process.env.TURN_URL) {
+      const turnUrls = process.env.TURN_URL.split(',').map((u) => u.trim()).filter(Boolean);
+      const entry = { urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls };
+      if (process.env.TURN_USERNAME) entry.username = process.env.TURN_USERNAME;
+      if (process.env.TURN_PASSWORD) entry.credential = process.env.TURN_PASSWORD;
+      servers.push(entry);
+    }
+  } catch (err) {
+    console.warn('ICE/TURN fetch warning:', err.message);
+  }
+  cachedIceServers = servers;
+  cachedIceAt = Date.now();
+  res.json({ iceServers: servers, hasTurn: servers.some((s) => String(s.urls).startsWith('turn')) });
+});
+
 app.get('/api/rooms', requireAuth, async (req, res) => {
   res.json({ rooms: await db.listRooms() });
 });

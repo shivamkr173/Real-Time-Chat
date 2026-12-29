@@ -96,12 +96,64 @@ function EmojiPicker({ onPick }) {
 // ─────────────────────────────────────────────
 // Message Bubble
 // ─────────────────────────────────────────────
-function Message({ msg, isOwn, showAvatar }) {
+function isLikelyImage(fileType, fileName) {
+  if (fileType && fileType.startsWith('image/')) return true;
+  return /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(fileName || '');
+}
+
+// Compress mobile camera photos (often 4-12 MB) to ~120-250 KB JPEG so E2EE WebSocket + Atlas never drop/timeout
+function compressImageToDataUrl(file, maxDim = 1280, quality = 0.78) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read photo file.'));
+    reader.onload = () => {
+      const dataUrl = reader.result;
+      // Keep small GIFs intact so animation stays
+      if (file.type === 'image/gif' && file.size < 1.5 * 1024 * 1024) {
+        return resolve({ dataUrl, fileType: 'image/gif', fileName: file.name, fileSize: file.size });
+      }
+      const img = new Image();
+      img.onerror = () => resolve({ dataUrl, fileType: file.type || 'image/jpeg', fileName: file.name, fileSize: file.size });
+      img.onload = () => {
+        try {
+          let w = img.naturalWidth || img.width;
+          let h = img.naturalHeight || img.height;
+          if (!w || !h) {
+            return resolve({ dataUrl, fileType: file.type || 'image/jpeg', fileName: file.name, fileSize: file.size });
+          }
+          if (w > maxDim || h > maxDim) {
+            const ratio = Math.min(maxDim / w, maxDim / h);
+            w = Math.round(w * ratio);
+            h = Math.round(h * ratio);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          const outUrl = canvas.toDataURL('image/jpeg', quality);
+          const approxBytes = Math.round((outUrl.length * 3) / 4);
+          const cleanName = (file.name || 'photo.jpg').replace(/\.[^.]+$/, '') + '.jpg';
+          resolve({ dataUrl: outUrl, fileType: 'image/jpeg', fileName: cleanName, fileSize: approxBytes });
+        } catch {
+          resolve({ dataUrl, fileType: file.type || 'image/jpeg', fileName: file.name, fileSize: file.size });
+        }
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function Message({ msg, isOwn, showAvatar, onPreviewImage }) {
   const audioRef = useRef(null);
   const [playing, setPlaying] = useState(false);
   const [dur, setDur]         = useState(0);
   const [prog, setProg]       = useState(0);
   const [showCipher, setShowCipher] = useState(false);
+  const [imgFailed, setImgFailed] = useState(false);
 
   if (msg.system) {
     return (
@@ -111,7 +163,7 @@ function Message({ msg, isOwn, showAvatar }) {
     );
   }
 
-  const isImage = msg.fileType?.startsWith('image/');
+  const isImage = isLikelyImage(msg.fileType, msg.fileName);
   const isAudio = msg.isVoice || msg.fileType?.startsWith('audio/');
 
   return (
@@ -138,8 +190,25 @@ function Message({ msg, isOwn, showAvatar }) {
               />
             </div>
           )}
-          {isImage && msg.file && (
-            <img className="msg-image" src={msg.file} alt={msg.fileName||'image'} onClick={()=>window.open(msg.file,'_blank')} />
+          {isImage && msg.file && !imgFailed && (
+            <img
+              className="msg-image"
+              src={msg.file}
+              alt={msg.fileName || 'photo'}
+              loading="lazy"
+              decoding="async"
+              onError={() => setImgFailed(true)}
+              onClick={() => onPreviewImage && onPreviewImage({ src: msg.file, name: msg.fileName || 'photo.jpg' })}
+            />
+          )}
+          {isImage && (!msg.file || imgFailed) && !msg.text && (
+            <div className="msg-file" style={{ opacity: 0.8 }}>
+              <div className="msg-file-icon">🖼️</div>
+              <div className="msg-file-info">
+                <span className="msg-file-name">Photo unavailable</span>
+                <span className="msg-file-size">{imgFailed ? 'Format not supported on this device' : 'Encrypted with an older key'}</span>
+              </div>
+            </div>
           )}
           {msg.file && !isImage && !isAudio && (
             <a className="msg-file" href={msg.file} download={msg.fileName} target="_blank" rel="noreferrer">
@@ -653,13 +722,32 @@ export default function ChatRoom({
     }
   };
 
-  const handleFileChange = (e) => {
+  const handleFileChange = async (e) => {
     const file = e.target.files[0];
+    e.target.value = '';
     if (!file) return;
+    if (isLikelyImage(file.type, file.name)) {
+      showToast('📤 Sending photo…');
+      try {
+        const compressed = await compressImageToDataUrl(file);
+        await sendFileOrVoicePayload(
+          compressed.dataUrl,
+          compressed.fileName,
+          compressed.fileType,
+          compressed.fileSize,
+          false
+        );
+      } catch (err) {
+        showToast('❌ Could not send photo: ' + (err.message || 'Unknown error'));
+      }
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      return showToast('⚠️ File too large (max 5 MB).');
+    }
     const reader = new FileReader();
     reader.onload = () => sendFileOrVoicePayload(reader.result, file.name, file.type, file.size, false);
     reader.readAsDataURL(file);
-    e.target.value = '';
   };
 
   const startRecording = async () => {
@@ -843,8 +931,8 @@ export default function ChatRoom({
       .map((m) => (m.system || m.encrypted ? m : { ...m, text: applyClientFilter(m.text, blockedWords, safeFilterOn) }))
       .filter((m) => {
         if (msgTypeFilter === 'text' && (m.file || m.system)) return false;
-        if (msgTypeFilter === 'image' && !m.fileType?.startsWith('image/')) return false;
-        if (msgTypeFilter === 'file' && (!m.file || m.fileType?.startsWith('image/') || m.isVoice)) return false;
+        if (msgTypeFilter === 'image' && !isLikelyImage(m.fileType, m.fileName)) return false;
+        if (msgTypeFilter === 'file' && (!m.file || isLikelyImage(m.fileType, m.fileName) || m.isVoice)) return false;
         if (msgTypeFilter === 'voice' && !m.isVoice) return false;
         if (msgTypeFilter === 'encrypted' && !m.encrypted) return false;
         if (msgSearch.trim()) {
@@ -878,9 +966,12 @@ export default function ChatRoom({
         callState={callState}
         localVideoStream={localVideoStream}
         remoteStreams={remoteStreams}
+        streamRev={streamRev}
         peerMedia={peerMedia}
+        peerStatus={peerStatus}
         isMuted={isMuted}
         isCamOff={isCamOff}
+        facingMode={facingMode}
         callTimer={callTimer}
         minimized={minimized}
         setMinimized={setMinimized}
@@ -891,8 +982,41 @@ export default function ChatRoom({
         onEnd={endCall}
         onToggleMute={toggleMute}
         onToggleCam={toggleCam}
+        onSwitchCamera={switchCamera}
         onAddParticipant={addParticipant}
       />
+
+      {previewImage && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 450, background: 'rgba(0,0,0,0.9)', padding: 16 }}
+          onClick={() => setPreviewImage(null)}
+        >
+          <div
+            style={{ position: 'relative', maxWidth: '94vw', maxHeight: '90dvh', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={previewImage.src}
+              alt={previewImage.name}
+              style={{ maxWidth: '94vw', maxHeight: '78dvh', borderRadius: 12, objectFit: 'contain', background: '#000' }}
+            />
+            <div style={{ display: 'flex', gap: 10 }}>
+              <a
+                href={previewImage.src}
+                download={previewImage.name || 'photo.jpg'}
+                className="btn-sm green"
+                style={{ textDecoration: 'none' }}
+              >
+                ⬇ Download
+              </a>
+              <button className="btn-sm" onClick={() => setPreviewImage(null)}>
+                ✕ Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && <div className="chat-toast">{toast}</div>}
 
@@ -1577,7 +1701,7 @@ export default function ChatRoom({
             {visibleMessages.map((msg, i) => {
               const isOwn = msg.sender === username;
               const showAvatar = !isOwn && (i === 0 || visibleMessages[i - 1]?.sender !== msg.sender);
-              return <Message key={msg.id || i} msg={msg} isOwn={isOwn} showAvatar={showAvatar} />;
+              return <Message key={msg.id || i} msg={msg} isOwn={isOwn} showAvatar={showAvatar} onPreviewImage={setPreviewImage} />;
             })}
             {typingOthers.length > 0 && (
               <div className="typing-indicator">

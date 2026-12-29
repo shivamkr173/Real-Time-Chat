@@ -1,17 +1,23 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import socket from './socket';
+import { apiFetch } from './api';
 import './GroupCall.css';
 
-const ICE_CONFIG = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
-  ],
-  iceCandidatePoolSize: 10,
-};
+// Fast reachable STUN defaults (removed dead openrelay.metered.ca which caused 10s+ hangs & black screens)
+const DEFAULT_ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
+function buildRtcConfig(iceServers) {
+  return {
+    iceServers: Array.isArray(iceServers) && iceServers.length ? iceServers : DEFAULT_ICE_SERVERS,
+    iceCandidatePoolSize: 2,
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
+  };
+}
 
 const COLORS = ['#00d4ff', '#ff6b6b', '#ffd93d', '#6bcb77', '#c77dff', '#ff9f43', '#48dbfb', '#ff6b81', '#a8edea'];
 function getColor(name = '') {
@@ -90,6 +96,16 @@ const CamIcon = ({ off }) => off ? (
   </svg>
 );
 
+const FlipCamIcon = () => (
+  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+    <path d="M9 13a3 3 0 0 1 5.2-2" />
+    <polyline points="14 8 15 11 12 11" />
+    <path d="M15 13a3 3 0 0 1-5.2 2" />
+    <polyline points="10 18 9 15 12 15" />
+  </svg>
+);
+
 const PhoneOffIcon = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
     <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91" />
@@ -139,11 +155,14 @@ const ChatBubbleIcon = () => (
 // ─────────────────────────────────────────────
 // Group WebRTC Hook (WhatsApp-style Mesh)
 // ─────────────────────────────────────────────
-export function useGroupWebRTC(room, myUsername, showToast) {
+export function useGroupWebRTC(room, myUsername, showToast, token = null) {
   const pcsRef = useRef(new Map());          // Map<peerUsername, RTCPeerConnection>
   const iceBufRef = useRef(new Map());       // Map<peerUsername, RTCIceCandidateInit[]>
   const remoteSetRef = useRef(new Map());    // Map<peerUsername, boolean>
-  const remoteTracksRef = useRef(new Map()); // Map<peerUsername, MediaStreamTrack[]>
+  const remoteStreamsRef = useRef(new Map());// Map<peerUsername, MediaStream> (stable per peer!)
+  const iceRestartedRef = useRef(new Map()); // Map<peerUsername, boolean>
+  const iceServersRef = useRef(DEFAULT_ICE_SERVERS);
+  const hasTurnRef = useRef(false);
   const localStreamRef = useRef(null);
   const pendingIncomingRef = useRef(null);
   const callIdRef = useRef(null);
@@ -151,6 +170,7 @@ export function useGroupWebRTC(room, myUsername, showToast) {
   const timerRef = useRef(null);
   const mutedRef = useRef(false);
   const camOffRef = useRef(false);
+  const facingModeRef = useRef('user');
   const toastRef = useRef(showToast);
   toastRef.current = showToast;
   const myUsernameRef = useRef(myUsername);
@@ -169,12 +189,31 @@ export function useGroupWebRTC(room, myUsername, showToast) {
   });
   const [localVideoStream, setLocalVideoStream] = useState(null);
   const [remoteStreams, setRemoteStreams] = useState({}); // { [peer]: MediaStream }
+  const [streamRev, setStreamRev] = useState({});         // { [peer]: number } triggers track-aware UI update without replacing MediaStream
   const [peerMedia, setPeerMedia] = useState({});         // { [peer]: { muted, camOff } }
+  const [peerStatus, setPeerStatus] = useState({});       // { [peer]: 'connecting' | 'connected' | 'reconnecting' | 'failed' }
   const [isMuted, setIsMuted] = useState(false);
   const [isCamOff, setIsCamOff] = useState(false);
   const [callTimer, setCallTimer] = useState(0);
   const [minimized, setMinimized] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [facingMode, setFacingMode] = useState('user');
+
+  // Pre-fetch ICE/TURN config on mount so starting/accepting a call has zero HTTP delay
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    apiFetch('/api/ice-servers', { token })
+      .then((res) => {
+        if (cancelled) return;
+        if (Array.isArray(res?.iceServers) && res.iceServers.length) {
+          iceServersRef.current = res.iceServers;
+          hasTurnRef.current = Boolean(res.hasTurn);
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [token]);
 
   const notify = useCallback((msg) => {
     if (toastRef.current) toastRef.current(msg);
@@ -188,19 +227,38 @@ export function useGroupWebRTC(room, myUsername, showToast) {
   const closePeer = useCallback((peer) => {
     const conn = pcsRef.current.get(peer);
     if (conn) {
-      try { conn.onicecandidate = null; conn.ontrack = null; conn.onconnectionstatechange = null; conn.close(); } catch {}
+      try {
+        conn.onicecandidate = null;
+        conn.ontrack = null;
+        conn.onconnectionstatechange = null;
+        conn.oniceconnectionstatechange = null;
+        conn.close();
+      } catch {}
       pcsRef.current.delete(peer);
     }
     iceBufRef.current.delete(peer);
     remoteSetRef.current.delete(peer);
-    remoteTracksRef.current.delete(peer);
+    remoteStreamsRef.current.delete(peer);
+    iceRestartedRef.current.delete(peer);
     setRemoteStreams((prev) => {
       if (!(peer in prev)) return prev;
       const next = { ...prev };
       delete next[peer];
       return next;
     });
+    setStreamRev((prev) => {
+      if (!(peer in prev)) return prev;
+      const next = { ...prev };
+      delete next[peer];
+      return next;
+    });
     setPeerMedia((prev) => {
+      if (!(peer in prev)) return prev;
+      const next = { ...prev };
+      delete next[peer];
+      return next;
+    });
+    setPeerStatus((prev) => {
       if (!(peer in prev)) return prev;
       const next = { ...prev };
       delete next[peer];
@@ -217,19 +275,30 @@ export function useGroupWebRTC(room, myUsername, showToast) {
       localStreamRef.current = null;
     }
     for (const [, conn] of pcsRef.current.entries()) {
-      try { conn.onicecandidate = null; conn.ontrack = null; conn.onconnectionstatechange = null; conn.close(); } catch {}
+      try {
+        conn.onicecandidate = null;
+        conn.ontrack = null;
+        conn.onconnectionstatechange = null;
+        conn.oniceconnectionstatechange = null;
+        conn.close();
+      } catch {}
     }
     pcsRef.current.clear();
     iceBufRef.current.clear();
     remoteSetRef.current.clear();
-    remoteTracksRef.current.clear();
+    remoteStreamsRef.current.clear();
+    iceRestartedRef.current.clear();
     pendingIncomingRef.current = null;
     callIdRef.current = null;
     mutedRef.current = false;
     camOffRef.current = false;
+    facingModeRef.current = 'user';
+    setFacingMode('user');
     setLocalVideoStream(null);
     setRemoteStreams({});
+    setStreamRev({});
     setPeerMedia({});
+    setPeerStatus({});
     setIsMuted(false);
     setIsCamOff(false);
     setMinimized(false);
@@ -257,11 +326,30 @@ export function useGroupWebRTC(room, myUsername, showToast) {
     }
   }, []);
 
+  const triggerIceRestart = useCallback(async (peer, conn, callId) => {
+    if (!conn || iceRestartedRef.current.get(peer)) return;
+    iceRestartedRef.current.set(peer, true);
+    setPeerStatus((prev) => ({ ...prev, [peer]: 'reconnecting' }));
+    try {
+      const offer = await conn.createOffer({ iceRestart: true });
+      await conn.setLocalDescription(offer);
+      socket.send({
+        type: 'CALL_OFFER',
+        callId: callId || callIdRef.current,
+        target: peer,
+        offer: conn.localDescription.toJSON(),
+        callType: callTypeRef.current,
+        iceRestart: true,
+      });
+    } catch {}
+  }, []);
+
   const getOrCreatePC = useCallback((peer, callId) => {
     let conn = pcsRef.current.get(peer);
     if (conn) return conn;
 
-    conn = new RTCPeerConnection(ICE_CONFIG);
+    conn = new RTCPeerConnection(buildRtcConfig(iceServersRef.current));
+    setPeerStatus((prev) => ({ ...prev, [peer]: 'connecting' }));
 
     conn.onicecandidate = (e) => {
       if (e.candidate) {
@@ -275,30 +363,70 @@ export function useGroupWebRTC(room, myUsername, showToast) {
       }
     };
 
+    // Keep ONE stable MediaStream per peer so mobile hardware video decoder never resets!
     conn.ontrack = (e) => {
-      const existing = remoteTracksRef.current.get(peer) || [];
+      let stream = remoteStreamsRef.current.get(peer);
+      if (!stream) {
+        stream = new MediaStream();
+        remoteStreamsRef.current.set(peer, stream);
+      }
       const incomingTracks = e.streams?.[0]?.getTracks?.()?.length
         ? e.streams[0].getTracks()
         : (e.track ? [e.track] : []);
-      let changed = false;
+      let added = false;
       for (const t of incomingTracks) {
-        if (!existing.some((x) => x.id === t.id)) {
-          existing.push(t);
-          changed = true;
+        if (!stream.getTracks().some((x) => x.id === t.id)) {
+          stream.addTrack(t);
+          added = true;
+          // Re-notify UI when mobile track finishes unmuting / receiving frames
+          t.onunmute = () => {
+            setStreamRev((prev) => ({ ...prev, [peer]: (prev[peer] || 0) + 1 }));
+          };
         }
       }
-      if (changed || !remoteTracksRef.current.has(peer)) {
-        remoteTracksRef.current.set(peer, existing);
-        const freshStream = new MediaStream(existing);
-        setRemoteStreams((prev) => ({ ...prev, [peer]: freshStream }));
+      setRemoteStreams((prev) => (prev[peer] === stream ? prev : { ...prev, [peer]: stream }));
+      if (added) {
+        setStreamRev((prev) => ({ ...prev, [peer]: (prev[peer] || 0) + 1 }));
+      }
+    };
+
+    conn.oniceconnectionstatechange = () => {
+      const s = conn.iceConnectionState;
+      if (s === 'connected' || s === 'completed') {
+        iceRestartedRef.current.set(peer, false);
+        setPeerStatus((prev) => ({ ...prev, [peer]: 'connected' }));
+        ensureTimerRunning();
+      } else if (s === 'checking' || s === 'new') {
+        setPeerStatus((prev) => (prev[peer] === 'connected' ? prev : { ...prev, [peer]: 'connecting' }));
+      } else if (s === 'disconnected') {
+        setPeerStatus((prev) => ({ ...prev, [peer]: 'reconnecting' }));
+        setTimeout(() => {
+          if (conn.iceConnectionState === 'disconnected' && pcsRef.current.get(peer) === conn) {
+            triggerIceRestart(peer, conn, callId);
+          }
+        }, 2500);
+      } else if (s === 'failed') {
+        if (!iceRestartedRef.current.get(peer)) {
+          triggerIceRestart(peer, conn, callId);
+        } else {
+          setPeerStatus((prev) => ({ ...prev, [peer]: 'failed' }));
+          if (!hasTurnRef.current) {
+            notify(`⚠️ ${peer} ke network se direct video connect nahi hua (mobile data pe TURN/Wi-Fi try karo).`);
+          }
+        }
       }
     };
 
     conn.onconnectionstatechange = () => {
       if (conn.connectionState === 'connected') {
+        setPeerStatus((prev) => ({ ...prev, [peer]: 'connected' }));
         ensureTimerRunning();
       } else if (conn.connectionState === 'failed') {
-        closePeer(peer);
+        if (!iceRestartedRef.current.get(peer)) {
+          triggerIceRestart(peer, conn, callId);
+        } else {
+          setPeerStatus((prev) => ({ ...prev, [peer]: 'failed' }));
+        }
       }
     };
 
@@ -313,7 +441,7 @@ export function useGroupWebRTC(room, myUsername, showToast) {
 
     pcsRef.current.set(peer, conn);
     return conn;
-  }, [closePeer, ensureTimerRunning, room]);
+  }, [ensureTimerRunning, notify, room, triggerIceRestart]);
 
   const sendMediaState = useCallback((muted, camOff) => {
     if (!callIdRef.current) return;
@@ -325,13 +453,34 @@ export function useGroupWebRTC(room, myUsername, showToast) {
     });
   }, []);
 
-  const acquireMedia = useCallback(async (callType) => {
-    const constraints = {
-      audio: { echoCancellation: true, noiseSuppression: true, sampleRate: 48000 },
-      video: callType === 'video' ? { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } } : false,
+  // Fast mobile-friendly media constraints with automatic audio fallback
+  const acquireMedia = useCallback(async (callType, facing = 'user') => {
+    const audioConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
     };
-    return navigator.mediaDevices.getUserMedia(constraints);
-  }, []);
+    if (callType !== 'video') {
+      return { stream: await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false }), actualType: 'audio' };
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraints,
+        video: {
+          facingMode: { ideal: facing },
+          width: { ideal: 480, max: 640 },
+          height: { ideal: 640, max: 640 },
+          frameRate: { ideal: 20, max: 24 },
+        },
+      });
+      return { stream, actualType: 'video' };
+    } catch (videoErr) {
+      // Fall back to audio-only so call still connects even if camera is busy/denied on mobile
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+      notify('Camera access nahi mila — audio mode mein connect ho rahe hain.');
+      return { stream, actualType: 'audio' };
+    }
+  }, [notify]);
 
   const addParticipant = useCallback((target) => {
     if (!target) return;
@@ -351,33 +500,36 @@ export function useGroupWebRTC(room, myUsername, showToast) {
 
   const startCall = useCallback(async (target, callType = 'audio') => {
     if (!target) return;
-    // If already in a call, add this friend to the ongoing call!
     if (callIdRef.current) {
       addParticipant(target);
       return;
     }
     try {
-      callTypeRef.current = callType === 'video' ? 'video' : 'audio';
-      const stream = await acquireMedia(callTypeRef.current);
+      const reqType = callType === 'video' ? 'video' : 'audio';
+      const { stream } = await acquireMedia(reqType, 'user');
+      callTypeRef.current = reqType;
       localStreamRef.current = stream;
       setLocalVideoStream(stream);
+      const hasCam = stream.getVideoTracks().length > 0;
       setIsMuted(false);
-      setIsCamOff(false);
+      setIsCamOff(reqType === 'video' && !hasCam);
       mutedRef.current = false;
-      camOffRef.current = false;
+      camOffRef.current = reqType === 'video' && !hasCam;
+      facingModeRef.current = 'user';
+      setFacingMode('user');
       setMinimized(false);
 
       socket.send({
         type: 'CALL_INVITE',
         target,
-        callType: callTypeRef.current,
+        callType: reqType,
         room,
       });
 
       setCallState({
         status: 'calling',
         callId: null,
-        type: callTypeRef.current,
+        type: reqType,
         from: myUsernameRef.current,
         target,
         participants: [myUsernameRef.current],
@@ -395,15 +547,19 @@ export function useGroupWebRTC(room, myUsername, showToast) {
     const incoming = pendingIncomingRef.current;
     if (!incoming) return;
     try {
-      callTypeRef.current = incoming.callType === 'video' ? 'video' : 'audio';
+      const reqType = incoming.callType === 'video' ? 'video' : 'audio';
+      callTypeRef.current = reqType;
       callIdRef.current = incoming.callId;
-      const stream = await acquireMedia(callTypeRef.current);
+      const { stream } = await acquireMedia(reqType, 'user');
       localStreamRef.current = stream;
       setLocalVideoStream(stream);
+      const hasCam = stream.getVideoTracks().length > 0;
       setIsMuted(false);
-      setIsCamOff(false);
+      setIsCamOff(reqType === 'video' && !hasCam);
       mutedRef.current = false;
-      camOffRef.current = false;
+      camOffRef.current = reqType === 'video' && !hasCam;
+      facingModeRef.current = 'user';
+      setFacingMode('user');
       setMinimized(false);
 
       socket.send({ type: 'CALL_JOIN', callId: incoming.callId });
@@ -449,6 +605,45 @@ export function useGroupWebRTC(room, myUsername, showToast) {
     sendMediaState(mutedRef.current, nextCamOff);
   }, [sendMediaState]);
 
+  // Switch between front and rear cameras on mobile without dropping the call
+  const switchCamera = useCallback(async () => {
+    if (!localStreamRef.current || callTypeRef.current !== 'video') return;
+    const nextFacing = facingModeRef.current === 'user' ? 'environment' : 'user';
+    try {
+      const newStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { exact: nextFacing },
+          width: { ideal: 480, max: 640 },
+          height: { ideal: 640, max: 640 },
+          frameRate: { ideal: 20, max: 24 },
+        },
+        audio: false,
+      });
+      const newTrack = newStream.getVideoTracks()[0];
+      if (!newTrack) return;
+      newTrack.enabled = !camOffRef.current;
+
+      // Replace track on every active RTCPeerConnection
+      for (const [, conn] of pcsRef.current.entries()) {
+        const sender = conn.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) await sender.replaceTrack(newTrack);
+      }
+
+      // Stop old video tracks and swap into local stream
+      const oldTracks = localStreamRef.current.getVideoTracks();
+      oldTracks.forEach((t) => {
+        localStreamRef.current.removeTrack(t);
+        t.stop();
+      });
+      localStreamRef.current.addTrack(newTrack);
+      facingModeRef.current = nextFacing;
+      setFacingMode(nextFacing);
+      setLocalVideoStream(new MediaStream(localStreamRef.current.getTracks()));
+    } catch {
+      notify('Is device par dusra camera switch nahi ho paya.');
+    }
+  }, [notify]);
+
   useEffect(() => {
     const offs = [
       socket.on('CALL_CREATED', (data) => {
@@ -479,7 +674,6 @@ export function useGroupWebRTC(room, myUsername, showToast) {
       }),
 
       socket.on('CALL_INCOMING', (data) => {
-        // Ignore if already actively in another call
         if (callIdRef.current && callIdRef.current !== data.callId) {
           socket.send({ type: 'CALL_DECLINE', callId: data.callId });
           return;
@@ -533,7 +727,7 @@ export function useGroupWebRTC(room, myUsername, showToast) {
               offer: conn.localDescription.toJSON(),
               callType: data.callType,
             });
-          } catch (err) {
+          } catch {
             notify(`Failed connecting to ${peer}`);
           }
         }
@@ -574,7 +768,7 @@ export function useGroupWebRTC(room, myUsername, showToast) {
           setCallState((prev) => (prev.status === 'idle' ? prev : { ...prev, status: 'active' }));
           ensureTimerRunning();
           sendMediaState(mutedRef.current, camOffRef.current);
-        } catch (err) {
+        } catch {
           notify(`Could not answer peer ${data.from}`);
         }
       }),
@@ -670,9 +864,12 @@ export function useGroupWebRTC(room, myUsername, showToast) {
     callState,
     localVideoStream,
     remoteStreams,
+    streamRev,
     peerMedia,
+    peerStatus,
     isMuted,
     isCamOff,
+    facingMode,
     callTimer,
     minimized,
     setMinimized,
@@ -685,44 +882,111 @@ export function useGroupWebRTC(room, myUsername, showToast) {
     endCall,
     toggleMute,
     toggleCam,
+    switchCamera,
   };
 }
 
 // ─────────────────────────────────────────────
-// Individual Video / Audio Tile
+// Individual Video / Audio Tile (No black screen!)
 // ─────────────────────────────────────────────
-function VideoTile({ name, profile, stream, isLocal = false, isVideoCall = true, muted = false, camOff = false, mini = false }) {
+function VideoTile({
+  name,
+  profile,
+  stream,
+  streamRev = 0,
+  connStatus = 'connected',
+  isLocal = false,
+  mirror = false,
+  isVideoCall = true,
+  muted = false,
+  camOff = false,
+  mini = false,
+}) {
   const videoRef = useRef(null);
+  const [hasFrames, setHasFrames] = useState(false);
+
+  const hasVideoTrack = Boolean(
+    stream &&
+    stream.getVideoTracks &&
+    stream.getVideoTracks().some((t) => t.readyState !== 'ended') &&
+    !camOff
+  );
+  const shouldShowVideoEl = isVideoCall && hasVideoTrack;
 
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    if (stream && !camOff) {
-      el.srcObject = stream;
-      el.play().catch(() => {});
-    } else {
-      el.srcObject = null;
+    if (!shouldShowVideoEl || !stream) {
+      if (el.srcObject) el.srcObject = null;
+      setHasFrames(false);
+      return;
     }
-  }, [stream, camOff, mini]);
+    // Only reassign srcObject when stream instance actually changes (prevents mobile decoder black flash)
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    const markLive = () => {
+      if (el.videoWidth > 0 && el.videoHeight > 0) setHasFrames(true);
+    };
+    el.onloadedmetadata = () => {
+      el.play().catch(() => {});
+      markLive();
+    };
+    el.onloadeddata = markLive;
+    el.onplaying = markLive;
+    el.onresize = markLive;
+    el.play().catch(() => {});
+    if (el.videoWidth > 0) setHasFrames(true);
+    return () => {
+      el.onloadedmetadata = null;
+      el.onloadeddata = null;
+      el.onplaying = null;
+      el.onresize = null;
+    };
+  }, [stream, streamRev, shouldShowVideoEl, mini]);
 
-  const hasVideoTrack = Boolean(stream && stream.getVideoTracks && stream.getVideoTracks().length > 0 && !camOff);
-  const showVideo = isVideoCall && hasVideoTrack;
+  // Reset frame indicator when camera turns off
+  useEffect(() => {
+    if (!shouldShowVideoEl) setHasFrames(false);
+  }, [shouldShowVideoEl]);
+
   const label = isLocal ? 'You' : (profile?.displayName || name);
+  const statusText = (() => {
+    if (camOff) return 'Camera off';
+    if (isLocal) return 'Starting camera…';
+    if (connStatus === 'failed') return 'Network blocked (Wi-Fi/TURN needed)';
+    if (connStatus === 'reconnecting') return 'Reconnecting…';
+    return 'Connecting video…';
+  })();
 
   return (
-    <div className={`gc-tile ${isLocal ? 'is-local' : ''} ${mini ? 'is-mini' : ''}`}>
-      {showVideo ? (
+    <div
+      className={`gc-tile ${isLocal ? 'is-local' : ''} ${mini ? 'is-mini' : ''}`}
+      onClick={() => {
+        // Mobile tap-to-play safety unlock
+        if (videoRef.current && videoRef.current.paused && shouldShowVideoEl) {
+          videoRef.current.play().catch(() => {});
+        }
+      }}
+    >
+      {shouldShowVideoEl && (
         <video
           ref={videoRef}
           autoPlay
           playsInline
+          webkit-playsinline="true"
           muted
-          className={`gc-video ${isLocal ? 'mirror' : ''}`}
+          className={`gc-video ${mirror ? 'mirror' : ''} ${hasFrames ? 'ready' : 'loading'}`}
         />
-      ) : (
+      )}
+      {(!shouldShowVideoEl || !hasFrames) && (
         <div className="gc-tile-fallback">
-          <CallAvatar name={name} src={profile?.avatar} size={mini ? 38 : 66} />
-          {!mini && camOff && isVideoCall && <span className="gc-cam-off-tag">Camera off</span>}
+          <CallAvatar name={name} src={profile?.avatar} size={mini ? 38 : 68} />
+          {!mini && (
+            <span className={`gc-cam-off-tag ${connStatus === 'failed' ? 'err' : ''}`}>
+              {statusText}
+            </span>
+          )}
         </div>
       )}
       <div className="gc-tile-label">
@@ -735,20 +999,19 @@ function VideoTile({ name, profile, stream, isLocal = false, isVideoCall = true,
 
 // ─────────────────────────────────────────────
 // Persistent Hidden Audio Track Player
-// (Ensures audio never interrupts when minimizing/expanding)
 // ─────────────────────────────────────────────
-function PeerAudioElement({ stream }) {
+function PeerAudioElement({ stream, streamRev = 0 }) {
   const audioRef = useRef(null);
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    if (stream) {
-      el.srcObject = stream;
-      el.play().catch(() => {});
-    } else {
-      el.srcObject = null;
+    if (!stream) {
+      if (el.srcObject) el.srcObject = null;
+      return;
     }
-  }, [stream]);
+    if (el.srcObject !== stream) el.srcObject = stream;
+    el.play().catch(() => {});
+  }, [stream, streamRev]);
   return <audio ref={audioRef} autoPlay playsInline style={{ display: 'none' }} />;
 }
 
@@ -842,9 +1105,12 @@ export function GroupCallOverlay({
   callState,
   localVideoStream,
   remoteStreams,
+  streamRev = {},
   peerMedia,
+  peerStatus = {},
   isMuted,
   isCamOff,
+  facingMode = 'user',
   callTimer,
   minimized,
   setMinimized,
@@ -855,10 +1121,10 @@ export function GroupCallOverlay({
   onEnd,
   onToggleMute,
   onToggleCam,
+  onSwitchCamera,
   onAddParticipant,
 }) {
-  // Draggable position for minimized PiP card
-  const [pipPos, setPipPos] = useState(null); // { right, bottom } | null
+  const [pipPos, setPipPos] = useState(null);
   const dragRef = useRef(null);
 
   const onPipPointerDown = (e) => {
@@ -897,7 +1163,7 @@ export function GroupCallOverlay({
   const invitedList = callState.invited || [];
   const totalCount = Math.max(1, (callState.participants || []).length);
   const isGroup = remotePeers.length >= 2 || (isIncoming && (callState.participants || []).length >= 2);
-  const gridCount = 1 + remotePeers.length; // self + remotes
+  const gridCount = 1 + remotePeers.length;
 
   const callTitle = (() => {
     if (isIncoming) {
@@ -931,19 +1197,20 @@ export function GroupCallOverlay({
     if (invitedList.length) {
       return `${fmtDuration(callTimer)} · Ringing ${invitedList.join(', ')}…`;
     }
+    if (remotePeers.length && remotePeers.every((p) => peerStatus[p] === 'connecting')) {
+      return `${fmtDuration(callTimer)} · Connecting…`;
+    }
     return fmtDuration(callTimer);
   })();
 
   return (
     <>
-      {/* Persistent audio elements stay mounted whether expanded or minimized */}
       <div style={{ display: 'none' }}>
         {Object.entries(remoteStreams).map(([peer, stream]) => (
-          <PeerAudioElement key={peer} stream={stream} />
+          <PeerAudioElement key={peer} stream={stream} streamRev={streamRev[peer] || 0} />
         ))}
       </div>
 
-      {/* Add Friend to Call modal */}
       {showAddModal && (
         <AddToCallModal
           friends={friends}
@@ -954,7 +1221,6 @@ export function GroupCallOverlay({
         />
       )}
 
-      {/* Minimized Floating PiP Call Window (lets user chat freely!) */}
       {minimized && !isIncoming && (
         <div
           className={`gc-pip ${isVideo ? 'video' : 'audio'}`}
@@ -968,6 +1234,8 @@ export function GroupCallOverlay({
                   name={remotePeers[0]}
                   profile={profiles[remotePeers[0]]}
                   stream={remoteStreams[remotePeers[0]]}
+                  streamRev={streamRev[remotePeers[0]] || 0}
+                  connStatus={peerStatus[remotePeers[0]] || 'connecting'}
                   isVideoCall={true}
                   muted={peerMedia[remotePeers[0]]?.muted}
                   camOff={peerMedia[remotePeers[0]]?.camOff}
@@ -978,6 +1246,7 @@ export function GroupCallOverlay({
                   name={myUsername}
                   stream={localVideoStream}
                   isLocal
+                  mirror={facingMode === 'user'}
                   isVideoCall={true}
                   muted={isMuted}
                   camOff={isCamOff}
@@ -1037,19 +1306,13 @@ export function GroupCallOverlay({
         </div>
       )}
 
-      {/* Full WhatsApp-Style Group Call Modal */}
       {(!minimized || isIncoming) && (
         <div className="gc-backdrop">
           <div className={`gc-modal ${isVideo && isActive ? 'video-active' : 'audio-mode'}`}>
-            {/* Top Header */}
             {!isIncoming && (
               <div className="gc-header">
                 <div className="gc-header-left">
-                  <button
-                    className="gc-hdr-btn"
-                    onClick={() => setMinimized(true)}
-                    title="Minimize & Chat"
-                  >
+                  <button className="gc-hdr-btn" onClick={() => setMinimized(true)} title="Minimize & Chat">
                     <MinimizeIcon />
                     <span>Chat</span>
                   </button>
@@ -1062,11 +1325,7 @@ export function GroupCallOverlay({
                   </div>
                 </div>
                 <div className="gc-header-right">
-                  <button
-                    className="gc-hdr-btn add"
-                    onClick={() => setShowAddModal(true)}
-                    title="Add friend to call"
-                  >
+                  <button className="gc-hdr-btn add" onClick={() => setShowAddModal(true)} title="Add friend to call">
                     <AddPersonIcon />
                     <span>Add</span>
                   </button>
@@ -1074,7 +1333,6 @@ export function GroupCallOverlay({
               </div>
             )}
 
-            {/* Main Stage */}
             {isIncoming ? (
               <div className="gc-incoming-stage">
                 <div className="gc-avatar-pulse">
@@ -1095,12 +1353,13 @@ export function GroupCallOverlay({
               </div>
             ) : isVideo && isActive ? (
               remotePeers.length === 1 ? (
-                /* Classic 1-on-1 WhatsApp video layout with self PiP */
                 <div className="gc-solo-stage">
                   <VideoTile
                     name={remotePeers[0]}
                     profile={profiles[remotePeers[0]]}
                     stream={remoteStreams[remotePeers[0]]}
+                    streamRev={streamRev[remotePeers[0]] || 0}
+                    connStatus={peerStatus[remotePeers[0]] || 'connecting'}
                     isVideoCall={true}
                     muted={peerMedia[remotePeers[0]]?.muted}
                     camOff={peerMedia[remotePeers[0]]?.camOff}
@@ -1110,6 +1369,7 @@ export function GroupCallOverlay({
                       name={myUsername}
                       stream={localVideoStream}
                       isLocal
+                      mirror={facingMode === 'user'}
                       isVideoCall={true}
                       muted={isMuted}
                       camOff={isCamOff}
@@ -1117,7 +1377,6 @@ export function GroupCallOverlay({
                   </div>
                 </div>
               ) : (
-                /* Group Video Grid (3, 4, 5, 6 participants!) */
                 <div className={`gc-grid count-${Math.min(gridCount, 6)}`}>
                   {remotePeers.map((peer) => (
                     <VideoTile
@@ -1125,6 +1384,8 @@ export function GroupCallOverlay({
                       name={peer}
                       profile={profiles[peer]}
                       stream={remoteStreams[peer]}
+                      streamRev={streamRev[peer] || 0}
+                      connStatus={peerStatus[peer] || 'connecting'}
                       isVideoCall={true}
                       muted={peerMedia[peer]?.muted}
                       camOff={peerMedia[peer]?.camOff}
@@ -1134,6 +1395,7 @@ export function GroupCallOverlay({
                     name={myUsername}
                     stream={localVideoStream}
                     isLocal
+                    mirror={facingMode === 'user'}
                     isVideoCall={true}
                     muted={isMuted}
                     camOff={isCamOff}
@@ -1141,7 +1403,6 @@ export function GroupCallOverlay({
                 </div>
               )
             ) : (
-              /* Calling state OR Group Audio Call stage */
               <div className="gc-audio-stage">
                 <div className="gc-audio-grid">
                   {callState.status === 'calling' && remotePeers.length === 0 ? (
@@ -1164,6 +1425,8 @@ export function GroupCallOverlay({
                           <CallAvatar name={peer} src={profiles[peer]?.avatar} size={68} />
                           <span className="gc-audio-name">{profiles[peer]?.displayName || peer}</span>
                           {peerMedia[peer]?.muted && <span className="gc-audio-muted">Muted</span>}
+                          {peerStatus[peer] === 'connecting' && <span className="gc-audio-ringing">Connecting…</span>}
+                          {peerStatus[peer] === 'failed' && <span className="gc-audio-muted">Network blocked</span>}
                         </div>
                       ))}
                       <div className="gc-audio-card is-self">
@@ -1184,7 +1447,6 @@ export function GroupCallOverlay({
               </div>
             )}
 
-            {/* Bottom Controls Bar */}
             <div className="gc-controls">
               {isIncoming ? (
                 <>
@@ -1197,34 +1459,23 @@ export function GroupCallOverlay({
                 </>
               ) : (
                 <>
-                  <button
-                    className={`gc-ctrl ${isMuted ? 'warn' : ''}`}
-                    onClick={onToggleMute}
-                    title={isMuted ? 'Unmute' : 'Mute'}
-                  >
+                  <button className={`gc-ctrl ${isMuted ? 'warn' : ''}`} onClick={onToggleMute} title={isMuted ? 'Unmute' : 'Mute'}>
                     <MicIcon muted={isMuted} />
                   </button>
                   {isVideo && (
-                    <button
-                      className={`gc-ctrl ${isCamOff ? 'warn' : ''}`}
-                      onClick={onToggleCam}
-                      title={isCamOff ? 'Turn camera on' : 'Turn camera off'}
-                    >
+                    <button className={`gc-ctrl ${isCamOff ? 'warn' : ''}`} onClick={onToggleCam} title={isCamOff ? 'Turn camera on' : 'Turn camera off'}>
                       <CamIcon off={isCamOff} />
                     </button>
                   )}
-                  <button
-                    className="gc-ctrl add"
-                    onClick={() => setShowAddModal(true)}
-                    title="Add friend to this call"
-                  >
+                  {isVideo && isActive && (
+                    <button className="gc-ctrl" onClick={onSwitchCamera} title="Switch front/back camera">
+                      <FlipCamIcon />
+                    </button>
+                  )}
+                  <button className="gc-ctrl add" onClick={() => setShowAddModal(true)} title="Add friend to this call">
                     <AddPersonIcon />
                   </button>
-                  <button
-                    className="gc-ctrl chat"
-                    onClick={() => setMinimized(true)}
-                    title="Minimize & Chat"
-                  >
+                  <button className="gc-ctrl chat" onClick={() => setMinimized(true)} title="Minimize & Chat">
                     <ChatBubbleIcon />
                   </button>
                   <button className="gc-ctrl end" onClick={onEnd} title="Leave / End call">

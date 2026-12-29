@@ -1,26 +1,45 @@
 const nodemailer = require('nodemailer');
 
+let cachedTransporter = null;
+let cachedKey = '';
+
 function getMailConfig() {
   const host = process.env.SMTP_HOST || 'smtp.gmail.com';
   const port = Number(process.env.SMTP_PORT || 465);
   const user = process.env.SMTP_USER || '';
   const pass = process.env.SMTP_PASS || '';
   const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE === 'true' : port === 465;
+  const resendKey = process.env.RESEND_API_KEY || '';
+  const brevoKey = process.env.BREVO_API_KEY || '';
   const from = process.env.EMAIL_FROM || (user ? `KRCC Chat <${user}>` : 'KRCC Chat <no-reply@krcc.app>');
-  const configured = Boolean(user && pass);
-  return { host, port, user, pass, secure, from, configured };
+  const smtpConfigured = Boolean(user && pass);
+  const configured = Boolean(resendKey || brevoKey || smtpConfigured);
+  return { host, port, user, pass, secure, from, resendKey, brevoKey, smtpConfigured, configured };
 }
 
 function isMailConfigured() {
   return getMailConfig().configured;
 }
 
-function createTransport() {
-  const cfg = getMailConfig();
-  return nodemailer.createTransport({
+function isRealRecipientEmail(email) {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) return false;
+  if (clean.endsWith('@krcc.app') || clean.endsWith('@example.com')) return false;
+  return true;
+}
+
+function getTransporter(cfg) {
+  const key = `${cfg.host}:${cfg.port}:${cfg.secure}:${cfg.user}`;
+  if (cachedTransporter && cachedKey === key) return cachedTransporter;
+  cachedTransporter = nodemailer.createTransport({
     host: cfg.host,
     port: cfg.port,
     secure: cfg.secure,
+    pool: true,
+    maxConnections: 2,
+    connectionTimeout: 6000,
+    greetingTimeout: 6000,
+    socketTimeout: 8000,
     auth: {
       user: cfg.user,
       pass: cfg.pass,
@@ -29,23 +48,83 @@ function createTransport() {
       ? { tls: { rejectUnauthorized: false } }
       : {}),
   });
+  cachedKey = key;
+  return cachedTransporter;
+}
+
+async function sendViaResend(cfg, { to, subject, html, text }) {
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.resendKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      from: cfg.from,
+      to: [to],
+      subject,
+      html,
+      text,
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || `Resend error (${res.status})`);
+  return { sent: true, configured: true, provider: 'resend', messageId: data.id };
+}
+
+async function sendViaBrevo(cfg, { to, subject, html, text }) {
+  const senderMatch = cfg.from.match(/^(.*)<([^>]+)>$/);
+  const sender = senderMatch
+    ? { name: senderMatch[1].trim() || 'KRCC Chat', email: senderMatch[2].trim() }
+    : { name: 'KRCC Chat', email: cfg.user || cfg.from };
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'api-key': cfg.brevoKey,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      sender,
+      to: [{ email: to }],
+      subject,
+      htmlContent: html,
+      textContent: text,
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || `Brevo error (${res.status})`);
+  return { sent: true, configured: true, provider: 'brevo', messageId: data.messageId };
 }
 
 async function sendMail({ to, subject, html, text }) {
+  const recipient = (to || '').trim().toLowerCase();
+  if (!isRealRecipientEmail(recipient)) {
+    return { sent: false, configured: isMailConfigured(), skipped: true, error: 'Recipient is not a real email address.' };
+  }
+
   const cfg = getMailConfig();
   if (!cfg.configured) {
-    return { sent: false, configured: false, error: 'SMTP_USER/SMTP_PASS not configured on server.' };
+    return { sent: false, configured: false, error: 'Email provider (SMTP/Resend/Brevo) is not configured on server.' };
   }
+
   try {
-    const transporter = createTransport();
+    if (cfg.resendKey) {
+      return await sendViaResend(cfg, { to: recipient, subject, html, text });
+    }
+    if (cfg.brevoKey) {
+      return await sendViaBrevo(cfg, { to: recipient, subject, html, text });
+    }
+    const transporter = getTransporter(cfg);
     const info = await transporter.sendMail({
       from: cfg.from,
-      to,
+      to: recipient, // Strictly sent only to the registered user's email
       subject,
       text,
       html,
     });
-    return { sent: true, configured: true, messageId: info.messageId };
+    return { sent: true, configured: true, provider: 'smtp', messageId: info.messageId };
   } catch (err) {
     console.error('Mail send failed:', err.message);
     return { sent: false, configured: true, error: err.message };
@@ -104,6 +183,7 @@ async function sendPasswordChangedAlert(to, name, username) {
 
 module.exports = {
   isMailConfigured,
+  isRealRecipientEmail,
   sendVerificationOtp,
   sendPasswordResetOtp,
   sendPasswordChangedAlert,

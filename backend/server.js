@@ -590,12 +590,17 @@ app.post('/api/auth/reset-password', async (req, res) => {
       resetOtpExpiry: null,
     });
     await db.addAuditLog('PASSWORD_RESET', user.username, user.email, 'Password reset via Gmail OTP');
-    const mailRes = await mailer.sendPasswordChangedAlert(user.email, user.name, user.username);
+    const canAlert = mailer.isMailConfigured() && mailer.isRealRecipientEmail(user.email);
+    if (canAlert) {
+      mailer.sendPasswordChangedAlert(user.email, user.name, user.username).catch((e) => {
+        console.error('Background reset alert email failed:', e.message);
+      });
+    }
     res.json({
       ok: true,
-      emailAlertSent: mailRes.sent,
-      message: mailRes.sent
-        ? 'Password reset successful! Confirmation sent to your Gmail.'
+      emailAlertSent: canAlert,
+      message: canAlert
+        ? `Password reset successful! Security alert is being sent to ${user.email}.`
         : 'Password reset successful! You can now log in.',
     });
   } catch (err) {
@@ -625,17 +630,23 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
     await db.updateUser(user.username, { passwordHash: hash, salt });
     await db.addAuditLog('PASSWORD_CHANGE', user.username, user.email || user.username, 'User changed password');
 
-    let mailRes = { sent: false };
-    if (user.email && user.email.includes('@')) {
-      mailRes = await mailer.sendPasswordChangedAlert(user.email, user.name, user.username);
+    const targetEmail = (user.email || '').trim().toLowerCase();
+    const canAlert = mailer.isMailConfigured() && mailer.isRealRecipientEmail(targetEmail);
+    if (canAlert) {
+      // Send alert strictly to this registered user's email without blocking the response
+      mailer.sendPasswordChangedAlert(targetEmail, user.name, user.username).catch((e) => {
+        console.error('Background password alert email failed:', e.message);
+      });
     }
 
     res.json({
       ok: true,
-      emailAlertSent: mailRes.sent,
-      message: mailRes.sent
-        ? `Password updated! A security alert email has been sent to ${user.email}.`
-        : 'Password updated! (Configure SMTP_USER/SMTP_PASS to send Gmail alert emails.)',
+      emailAlertSent: canAlert,
+      message: canAlert
+        ? `Password updated! A security alert email is being sent to ${targetEmail}.`
+        : mailer.isRealRecipientEmail(targetEmail)
+          ? 'Password updated! (Email server not configured for alerts.)'
+          : 'Password updated! (No real Gmail is linked to this account, so no alert email was sent.)',
     });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Password change failed.' });

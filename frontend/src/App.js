@@ -1,36 +1,142 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import socket from './socket';
+import { apiFetch } from './api';
+import { ensureKeyPair } from './crypto';
 import Login from './Login';
 import ChatRoom from './ChatRoom';
+import AdminPanel from './AdminPanel';
 import './App.css';
 
 export default function App() {
-  const [user, setUser] = useState(null); // { username, room }
+  const [session, setSession] = useState(null); // { token, user, rooms, blockedWords, room, keyBundle }
+  const [view, setView] = useState('chat'); // 'chat' | 'admin'
+  const [booting, setBooting] = useState(true);
 
-  const handleLogin = (userData) => {
-    // Register LOGIN + JOIN as rejoin payloads
-    // These will auto-resend if Render spins down and reconnects
-    socket.setRejoinPayloads([
-      { type: 'LOGIN', username: userData.username },
-      { type: 'JOIN',  username: userData.username, room: userData.room },
-    ]);
-    socket.send({ type: 'LOGIN', username: userData.username });
-    socket.send({ type: 'JOIN',  username: userData.username, room: userData.room });
-    setUser(userData);
-  };
+  const connectSocketSession = useCallback((token, room, publicKeyJwk) => {
+    const payloads = [
+      { type: 'AUTH', token, publicKey: publicKeyJwk || null },
+      { type: 'JOIN', room },
+    ];
+    socket.setRejoinPayloads(payloads);
+    socket.send(payloads[0]);
+    socket.send(payloads[1]);
+  }, []);
 
-  const handleLeave = () => {
+  useEffect(() => {
+    const savedToken = sessionStorage.getItem('krcc_token');
+    const savedRoom = sessionStorage.getItem('krcc_room') || 'general';
+    if (!savedToken) {
+      setBooting(false);
+      return;
+    }
+
+    (async () => {
+      try {
+        const data = await apiFetch('/api/auth/me', { token: savedToken });
+        const keyBundle = await ensureKeyPair(data.user.username);
+        if (keyBundle?.publicKeyJwk && !data.user.publicKey) {
+          await apiFetch('/api/auth/public-key', {
+            method: 'POST',
+            token: savedToken,
+            body: { publicKey: keyBundle.publicKeyJwk },
+          });
+        }
+        connectSocketSession(savedToken, savedRoom, keyBundle?.publicKeyJwk);
+        setSession({
+          token: savedToken,
+          user: data.user,
+          rooms: data.rooms || [],
+          blockedWords: data.blockedWords || [],
+          room: savedRoom,
+          keyBundle,
+        });
+      } catch {
+        sessionStorage.removeItem('krcc_token');
+        sessionStorage.removeItem('krcc_room');
+      } finally {
+        setBooting(false);
+      }
+    })();
+  }, [connectSocketSession]);
+
+  const handleLogout = useCallback(() => {
     socket.clearRejoinPayloads();
-    socket.send({ type: 'LEAVE' });
-    setUser(null);
+    socket.send({ type: 'LOGOUT' });
+    sessionStorage.removeItem('krcc_token');
+    sessionStorage.removeItem('krcc_room');
+    setSession(null);
+    setView('chat');
+  }, []);
+
+  useEffect(() => {
+    const offForce = socket.on('FORCE_LOGOUT', (d) => {
+      alert(d.reason || 'You have been logged out.');
+      handleLogout();
+    });
+    const offRole = socket.on('ROLE_UPDATED', (d) => {
+      setSession((prev) => (prev ? { ...prev, user: { ...prev.user, role: d.role } } : prev));
+    });
+    return () => {
+      offForce();
+      offRole();
+    };
+  }, [handleLogout]);
+
+  const handleLogin = (authData) => {
+    sessionStorage.setItem('krcc_token', authData.token);
+    sessionStorage.setItem('krcc_room', authData.room);
+    connectSocketSession(authData.token, authData.room, authData.keyBundle?.publicKeyJwk);
+    setSession(authData);
+    setView('chat');
   };
 
-  if (!user) return <Login onLogin={handleLogin} />;
+  const handleRoomChange = (newRoom) => {
+    sessionStorage.setItem('krcc_room', newRoom);
+    setSession((prev) => {
+      if (!prev) return prev;
+      socket.setRejoinPayloads([
+        { type: 'AUTH', token: prev.token, publicKey: prev.keyBundle?.publicKeyJwk || null },
+        { type: 'JOIN', room: newRoom },
+      ]);
+      socket.send({ type: 'JOIN', room: newRoom });
+      return { ...prev, room: newRoom };
+    });
+  };
+
+  if (booting) {
+    return (
+      <div style={{ minHeight: '100vh', background: '#0a0c12', color: '#7c8299', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif' }}>
+        Restoring encrypted session...
+      </div>
+    );
+  }
+
+  if (!session) {
+    return <Login onLogin={handleLogin} />;
+  }
+
+  if (view === 'admin' && session.user.role === 'admin') {
+    return (
+      <AdminPanel
+        token={session.token}
+        currentUser={session.user}
+        onBackToChat={() => setView('chat')}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
   return (
     <ChatRoom
-      username={user.username}
-      room={user.room}
-      onLeave={handleLeave}
+      token={session.token}
+      currentUser={session.user}
+      initialRooms={session.rooms}
+      initialBlockedWords={session.blockedWords}
+      room={session.room}
+      keyBundle={session.keyBundle}
+      onSwitchRoom={handleRoomChange}
+      onOpenAdmin={() => setView('admin')}
+      onLogout={handleLogout}
     />
   );
 }

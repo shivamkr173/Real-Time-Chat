@@ -79,9 +79,20 @@ class SocketManager {
 
 const RENDER_URL = 'wss://prodigy-trackcode-4.onrender.com';
 
-const WS_URL = process.env.NODE_ENV === 'production'
-  ? RENDER_URL
-  : 'ws://localhost:3001';
+function resolveWsUrl() {
+  if (process.env.REACT_APP_WS_URL) return process.env.REACT_APP_WS_URL;
+  const host = window.location.hostname;
+  if (window.location.port === '3000') {
+    return `ws://${host}:3001`;
+  }
+  if (host.endsWith('.vercel.app') || host.endsWith('.netlify.app')) {
+    return RENDER_URL;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}`;
+}
+
+const WS_URL = resolveWsUrl();
 
 const socket = new SocketManager(WS_URL);
 export default socket;

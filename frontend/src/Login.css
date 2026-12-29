@@ -166,3 +166,65 @@
   .join-btn:hover:not(.disabled):not(.loading) { background: #22e0ff; box-shadow: 0 0 36px var(--accent-glow); transform: translateY(-1px); }
   .room-chip:hover { background: rgba(255,255,255,.08); color: var(--text); }
 }
+
+/* ── Auth Tabs & Password Input ── */
+.auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: rgba(255,255,255,0.03);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 4px;
+  margin-bottom: 18px;
+}
+.auth-tab {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 9px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: all .2s;
+}
+.auth-tab.active {
+  background: var(--accent-dim);
+  color: var(--accent);
+  border: 1px solid var(--border-accent);
+}
+.label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.demo-admin-btn {
+  background: rgba(199, 125, 255, 0.12);
+  border: 1px solid rgba(199, 125, 255, 0.35);
+  color: #c77dff;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all .15s;
+}
+.demo-admin-btn:hover { background: rgba(199, 125, 255, 0.22); }
+.pass-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.pass-input { padding-right: 60px; }
+.pass-toggle {
+  position: absolute;
+  right: 12px;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.pass-toggle:hover { color: var(--text); }

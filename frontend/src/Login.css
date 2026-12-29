@@ -256,3 +256,44 @@
   border: 1px solid rgba(107, 203, 119, 0.25);
 }
 .login-card { max-width: 460px; }
+
+.google-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.google-divider::before,
+.google-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+.google-btn-wrap {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  min-height: 40px;
+}
+.google-fallback-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255,255,255,0.18);
+  background: #ffffff;
+  color: #1f2937;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s, opacity 0.15s;
+}
+.google-fallback-btn:hover { opacity: 0.94; transform: translateY(-1px); }

@@ -10,6 +10,9 @@ const userSchema = new mongoose.Schema({
   dob: { type: String, default: '' },
   gender: { type: String, default: 'Prefer not to say' },
   emailVerified: { type: Boolean, default: false },
+  authProvider: { type: String, default: 'local' },
+  googleSub: { type: String, default: null, index: true },
+  profileCompleted: { type: Boolean, default: true },
   verificationOtpHash: { type: String, default: null },
   verificationOtpExpiry: { type: Number, default: null },
   resetOtpHash: { type: String, default: null },
@@ -281,6 +284,30 @@ async function updateUser(username, patch) {
   Object.assign(db.users[username], patch);
   store.saveDb();
   return db.users[username];
+}
+
+async function renameUser(oldUsername, newUsername, patch = {}) {
+  if (oldUsername === newUsername) {
+    return updateUser(oldUsername, patch);
+  }
+  if (mongoConnected) {
+    const existing = await UserModel.findOne({ username: oldUsername }).lean();
+    if (!existing) return null;
+    await UserModel.updateOne({ username: oldUsername }, { $set: { ...patch, username: newUsername } });
+    await SessionModel.updateMany({ username: oldUsername }, { $set: { username: newUsername } });
+    return UserModel.findOne({ username: newUsername }).lean();
+  }
+  const db = store.getDb();
+  const existing = db.users[oldUsername];
+  if (!existing) return null;
+  delete db.users[oldUsername];
+  const updated = { ...existing, ...patch, username: newUsername };
+  db.users[newUsername] = updated;
+  for (const s of db.sessions || []) {
+    if (s.username === oldUsername) s.username = newUsername;
+  }
+  store.saveDb();
+  return updated;
 }
 
 async function listUsers() {
@@ -815,6 +842,7 @@ module.exports = {
   findUser,
   createUser,
   updateUser,
+  renameUser,
   listUsers,
   deleteUser,
   createPost,

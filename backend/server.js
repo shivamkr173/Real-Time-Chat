@@ -434,6 +434,22 @@ async function requireAuth(req, res, next) {
   if (user.emailVerified === false && user.role !== 'admin') {
     return res.status(403).json({ error: 'Please verify your Gmail address before accessing KRCC Chat.' });
   }
+  const p = req.path || '';
+  const orig = req.originalUrl || '';
+  const isAuthAllowed =
+    orig.startsWith('/api/auth/me') ||
+    orig.startsWith('/api/auth/complete-profile') ||
+    orig.startsWith('/api/auth/logout') ||
+    orig.startsWith('/api/auth/public-key') ||
+    p === '/me' ||
+    p === '/complete-profile' ||
+    p === '/logout';
+  if (user.profileCompleted === false && !isAuthAllowed) {
+    return res.status(403).json({
+      error: 'Please complete your profile before using KRCC Chat.',
+      needsProfileCompletion: true,
+    });
+  }
   req.user = user;
   req.sid = decoded.sid || null;
   next();
@@ -697,6 +713,163 @@ app.post('/api/auth/resend-otp', async (req, res) => {
     res.json({ ok: true, message: `New verification OTP sent to ${user.email}.` });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Failed to resend OTP.' });
+  }
+});
+
+// ─────────────────────────────────────────────
+// Google Sign-In / Sign-Up + First-Time Profile Completion Gate
+// ─────────────────────────────────────────────
+app.get('/api/auth/config', (req, res) => {
+  res.json({
+    googleClientId: (process.env.GOOGLE_CLIENT_ID || '').trim(),
+  });
+});
+
+app.post('/api/auth/google', async (req, res) => {
+  try {
+    const clientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
+    if (!clientId) {
+      return res.status(503).json({
+        error: 'Google Sign-In is not configured yet. Add GOOGLE_CLIENT_ID in Render Environment.',
+      });
+    }
+    const { credential, publicKey } = req.body || {};
+    if (!credential || typeof credential !== 'string') {
+      return res.status(400).json({ error: 'Missing Google credential token.' });
+    }
+
+    // Verify ID token directly with Google's tokeninfo endpoint
+    const resp = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);
+    const info = await resp.json().catch(() => ({}));
+    if (!resp.ok || !info.email) {
+      return res.status(401).json({ error: 'Invalid or expired Google token.' });
+    }
+    if (info.aud !== clientId) {
+      return res.status(401).json({ error: 'Google token audience mismatch.' });
+    }
+    if (!(info.email_verified === true || info.email_verified === 'true')) {
+      return res.status(401).json({ error: 'Google account email is not verified.' });
+    }
+
+    const email = info.email.trim().toLowerCase();
+    let user = await db.findUserByEmail(email);
+    let isNewUser = false;
+
+    if (user) {
+      if (user.banned) {
+        return res.status(403).json({ error: 'Your account has been banned by an administrator.' });
+      }
+      const patch = { emailVerified: true, lastSeen: Date.now() };
+      if (!user.googleSub && info.sub) patch.googleSub = info.sub;
+      if (!user.avatarUrl && info.picture) patch.avatarUrl = info.picture;
+      if (publicKey) patch.publicKey = publicKey;
+      user = await db.updateUser(user.username, patch);
+    } else {
+      isNewUser = true;
+      const basePrefix = (email.split('@')[0] || 'user').replace(/[^a-zA-Z0-9_]/g, '').slice(0, 12) || 'user';
+      const tempUsername = `g_${basePrefix}_${Math.random().toString(36).slice(2, 6)}`;
+      const randomPass = `G!${Math.random().toString(36).slice(2)}${Date.now()}`;
+      const { salt, hash } = store.hashPassword(randomPass);
+      user = await db.createUser({
+        username: tempUsername,
+        name: (info.name || basePrefix).trim().slice(0, 50),
+        email,
+        dob: '',
+        gender: 'Prefer not to say',
+        emailVerified: true,
+        authProvider: 'google',
+        googleSub: info.sub || null,
+        profileCompleted: false, // Mandatory profile setup on first Google sign-up!
+        passwordHash: hash,
+        salt,
+        role: 'user',
+        avatarUrl: info.picture || null,
+        publicKey: publicKey || null,
+      });
+      await db.addAuditLog('GOOGLE_SIGNUP', user.username, email, 'New user signed up via Google (profile pending)');
+    }
+
+    const { token } = await issueSessionToken(user, req);
+    const needsProfileCompletion = user.profileCompleted === false;
+    const roomsList = await db.listRooms();
+    const blockedWords = await db.getBlockedWords();
+    res.json({
+      ok: true,
+      token,
+      user: { ...sanitize(user), friendsDetailed: await buildFriendsDetailed(user) },
+      rooms: roomsList,
+      blockedWords,
+      isNewUser,
+      needsProfileCompletion,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Google Sign-In failed.' });
+  }
+});
+
+app.post('/api/auth/complete-profile', requireAuth, async (req, res) => {
+  try {
+    const oldUsername = req.user.username;
+    const { name, username, dob, gender, bio, password, confirmPassword, publicKey } = req.body || {};
+
+    const cleanName = String(name || '').trim();
+    const cleanUser = String(username || '').trim();
+    const cleanDob = String(dob || '').trim();
+    const cleanGender = String(gender || '').trim();
+    const cleanBio = String(bio || '').trim().slice(0, 200);
+
+    if (cleanName.length < 2) return res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+    if (!/^[a-zA-Z0-9_.-]{2,24}$/.test(cleanUser)) {
+      return res.status(400).json({ error: 'Username must be 2–24 chars (letters, numbers, _, ., -).' });
+    }
+    if (!cleanDob) return res.status(400).json({ error: 'Date of Birth is required.' });
+    if (!ALLOWED_GENDERS.includes(cleanGender)) return res.status(400).json({ error: 'Please select a valid gender.' });
+
+    if (cleanUser.toLowerCase() !== oldUsername.toLowerCase()) {
+      const taken = await db.findUserCI(cleanUser);
+      if (taken) return res.status(409).json({ error: 'That username is already taken. Choose another one.' });
+    }
+
+    const patch = {
+      name: cleanName,
+      dob: cleanDob,
+      gender: cleanGender,
+      bio: cleanBio,
+      profileCompleted: true,
+      lastSeen: Date.now(),
+    };
+    if (publicKey) patch.publicKey = publicKey;
+
+    if (password) {
+      if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      if (password !== confirmPassword) return res.status(400).json({ error: 'Passwords do not match.' });
+      const { salt, hash } = store.hashPassword(password);
+      patch.salt = salt;
+      patch.passwordHash = hash;
+    }
+
+    const updated = await db.renameUser(oldUsername, cleanUser, patch);
+    if (!updated) return res.status(404).json({ error: 'User account not found.' });
+
+    await db.addAuditLog('PROFILE_COMPLETED', updated.username, updated.email, 'Completed first-time Google profile');
+
+    // Issue fresh JWT signed with the chosen canonical username (keeps same sid!)
+    const newToken = store.signToken({
+      username: updated.username,
+      role: updated.role,
+      ...(req.sid ? { sid: req.sid } : {}),
+    });
+    const roomsList = await db.listRooms();
+    const blockedWords = await db.getBlockedWords();
+    res.json({
+      ok: true,
+      token: newToken,
+      user: { ...sanitize(updated), friendsDetailed: await buildFriendsDetailed(updated) },
+      rooms: roomsList,
+      blockedWords,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Could not save profile.' });
   }
 });
 
@@ -1649,6 +1822,10 @@ wss.on('connection', (ws) => {
           sendTo(ws, { type: 'FORCE_LOGOUT', reason: 'Please verify your Gmail address first.' });
           return;
         }
+        if (user.profileCompleted === false) {
+          sendTo(ws, { type: 'PROFILE_INCOMPLETE', message: 'Complete your profile before entering chat.' });
+          return;
+        }
 
         if (data.publicKey) {
           await db.updateUser(user.username, { publicKey: data.publicKey });
@@ -2226,6 +2403,7 @@ wss.on('connection', (ws) => {
           username: c.username,
           muted: Boolean(data.muted),
           camOff: Boolean(data.camOff),
+          screenSharing: Boolean(data.screenSharing),
         }, c.username);
         break;
       }

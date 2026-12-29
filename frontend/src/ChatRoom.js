@@ -464,6 +464,9 @@ export default function ChatRoom({
   const avatarInputRef = useRef(null);
 
   const bottomRef = useRef(null);
+  const messagesScrollRef = useRef(null);
+  const stickToBottomRef = useRef(true);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
   const typingTimeout = useRef(null);
   const fileInputRef = useRef(null);
   const mediaRec = useRef(null);
@@ -496,6 +499,7 @@ export default function ChatRoom({
     isMuted, isCamOff, facingMode, callTimer,
     minimized, setMinimized, showAddModal, setShowAddModal,
     startCall, addParticipant, acceptCall, rejectCall, endCall, toggleMute, toggleCam, switchCamera,
+    isScreenSharing, toggleScreenShare,
   } = useGroupWebRTC(room, username, showToast, token);
 
   // Helper to decrypt a DM payload
@@ -798,9 +802,33 @@ export default function ChatRoom({
     return () => { active = false; };
   }, [showAddFriend, userSearchQ, token, friends, incomingReqs, outgoingReqs]);
 
+  const handleMessagesScroll = () => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom < 140;
+    stickToBottomRef.current = nearBottom;
+    setShowScrollBottom(!nearBottom);
+  };
+
+  // Scroll to bottom when switching rooms/DMs
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [roomMessages, dmMessages, activeChat, typers]);
+    stickToBottomRef.current = true;
+    setShowScrollBottom(false);
+    const el = messagesScrollRef.current;
+    if (el) {
+      requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; });
+    }
+  }, [activeChat.type, activeChat.name, activeChat.peer]);
+
+  // Only auto-scroll on new messages when user hasn't scrolled up to read history
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    const el = messagesScrollRef.current;
+    if (el) {
+      requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; });
+    }
+  }, [roomMessages, dmMessages, typers]);
 
   useEffect(() => {
     const h = (e) => { if (emojiRef.current && !emojiRef.current.contains(e.target)) setShowEmoji(false); };
@@ -1498,6 +1526,8 @@ export default function ChatRoom({
         onToggleMute={toggleMute}
         onToggleCam={toggleCam}
         onSwitchCamera={switchCamera}
+        isScreenSharing={isScreenSharing}
+        onToggleScreenShare={toggleScreenShare}
         onAddParticipant={addParticipant}
       />
 
@@ -2234,7 +2264,7 @@ export default function ChatRoom({
             showToast={showToast}
           />
         ) : (
-        <main className="chat-messages">
+        <main ref={messagesScrollRef} className="chat-messages" onScroll={handleMessagesScroll}>
           {isPrivateRoom && !activeRoomKey && (
             <form className="private-room-lock-bar" onSubmit={unlockPrivateRoom}>
               <span>🔒 This room is End-to-End Encrypted. Enter passphrase to decrypt &amp; send:</span>
@@ -2319,6 +2349,19 @@ export default function ChatRoom({
             )}
             <div ref={bottomRef} />
           </div>
+          {showScrollBottom && (
+            <button
+              type="button"
+              className="scroll-bottom-btn"
+              title="Jump to latest message"
+              onClick={() => {
+                const el = messagesScrollRef.current;
+                if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+              }}
+            >
+              ↓
+            </button>
+          )}
         </main>
         )}
       </div>

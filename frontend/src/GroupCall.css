@@ -278,6 +278,10 @@
 .gc-video.mirror {
   transform: scaleX(-1);
 }
+.gc-video.screen {
+  object-fit: contain;
+  background: #070a0f;
+}
 
 .gc-tile-fallback {
   position: relative;
@@ -436,6 +440,11 @@
   background: rgba(0, 176, 255, 0.2);
   border-color: rgba(0, 176, 255, 0.45);
   color: #5cd0ff;
+}
+.gc-ctrl.share-active {
+  background: rgba(37, 211, 102, 0.25);
+  border-color: rgba(37, 211, 102, 0.65);
+  color: #4ade80;
 }
 .gc-ctrl.accept {
   width: 58px;

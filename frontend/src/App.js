@@ -3,6 +3,7 @@ import socket from './socket';
 import { apiFetch } from './api';
 import { ensureKeyPair, keysMatch } from './crypto';
 import Login from './Login';
+import CompleteProfile from './CompleteProfile';
 import ChatRoom from './ChatRoom';
 import AdminPanel from './AdminPanel';
 import './App.css';
@@ -75,7 +76,6 @@ export default function App() {
 
   // Restore tab-scoped session on reload (supports independent accounts per tab!)
   useEffect(() => {
-    // If user clicked a password-reset email link, skip auto-restore so Reset screen opens directly
     const params = new URLSearchParams(window.location.search);
     if (params.get('resetToken')) {
       setBooting(false);
@@ -99,7 +99,10 @@ export default function App() {
             body: { publicKey: keyBundle.publicKeyJwk },
           }).catch(() => {});
         }
-        connectSocketSession(savedToken, savedRoom, keyBundle?.publicKeyJwk);
+        // Only connect chat WebSocket AFTER profile is completed!
+        if (data.user.profileCompleted !== false) {
+          connectSocketSession(savedToken, savedRoom, keyBundle?.publicKeyJwk);
+        }
         setSession({
           token: savedToken,
           user: data.user,
@@ -138,13 +141,27 @@ export default function App() {
     const offRole = socket.on('ROLE_UPDATED', (d) => {
       setSession((prev) => (prev ? { ...prev, user: { ...prev.user, role: d.role } } : prev));
     });
+    const offProfile = socket.on('PROFILE_INCOMPLETE', () => {
+      setSession((prev) => (prev ? { ...prev, user: { ...prev.user, profileCompleted: false } } : prev));
+    });
     return () => {
       offForce();
       offRole();
+      offProfile();
     };
   }, [handleLogout]);
 
   const handleLogin = (authData) => {
+    sessionStorage.setItem('krcc_token', authData.token);
+    sessionStorage.setItem('krcc_room', authData.room);
+    if (authData.user?.profileCompleted !== false) {
+      connectSocketSession(authData.token, authData.room, authData.keyBundle?.publicKeyJwk);
+    }
+    setSession(authData);
+    setView('chat');
+  };
+
+  const handleProfileCompleted = (authData) => {
     sessionStorage.setItem('krcc_token', authData.token);
     sessionStorage.setItem('krcc_room', authData.room);
     connectSocketSession(authData.token, authData.room, authData.keyBundle?.publicKeyJwk);
@@ -187,6 +204,21 @@ export default function App() {
     return (
       <ErrorBoundary>
         <Login onLogin={handleLogin} />
+      </ErrorBoundary>
+    );
+  }
+
+  // Mandatory gate for 1st-time Google sign-up users: must complete profile before anything else!
+  if (session.user.profileCompleted === false) {
+    return (
+      <ErrorBoundary>
+        <CompleteProfile
+          token={session.token}
+          user={session.user}
+          room={session.room}
+          onComplete={handleProfileCompleted}
+          onLogout={handleLogout}
+        />
       </ErrorBoundary>
     );
   }

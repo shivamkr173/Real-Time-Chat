@@ -106,6 +106,22 @@ const FlipCamIcon = () => (
   </svg>
 );
 
+const ScreenShareIcon = ({ active }) => (
+  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
+    <line x1="8" y1="21" x2="16" y2="21" />
+    <line x1="12" y1="17" x2="12" y2="21" />
+    {active ? (
+      <path d="M9 9l6 6M15 9l-6 6" />
+    ) : (
+      <>
+        <polyline points="9 10 12 7 15 10" />
+        <line x1="12" y1="7" x2="12" y2="14" />
+      </>
+    )}
+  </svg>
+);
+
 const PhoneOffIcon = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
     <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91" />
@@ -171,6 +187,9 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
   const mutedRef = useRef(false);
   const camOffRef = useRef(false);
   const facingModeRef = useRef('user');
+  const screenStreamRef = useRef(null);
+  const screenSharingRef = useRef(false);
+  const cameraTrackBackupRef = useRef(null);
   const toastRef = useRef(showToast);
   toastRef.current = showToast;
   const myUsernameRef = useRef(myUsername);
@@ -190,10 +209,11 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
   const [localVideoStream, setLocalVideoStream] = useState(null);
   const [remoteStreams, setRemoteStreams] = useState({}); // { [peer]: MediaStream }
   const [streamRev, setStreamRev] = useState({});         // { [peer]: number } triggers track-aware UI update without replacing MediaStream
-  const [peerMedia, setPeerMedia] = useState({});         // { [peer]: { muted, camOff } }
+  const [peerMedia, setPeerMedia] = useState({});         // { [peer]: { muted, camOff, screenSharing } }
   const [peerStatus, setPeerStatus] = useState({});       // { [peer]: 'connecting' | 'connected' | 'reconnecting' | 'failed' }
   const [isMuted, setIsMuted] = useState(false);
   const [isCamOff, setIsCamOff] = useState(false);
+  const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [callTimer, setCallTimer] = useState(0);
   const [minimized, setMinimized] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -274,6 +294,13 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       localStreamRef.current.getTracks().forEach((t) => { try { t.stop(); } catch {} });
       localStreamRef.current = null;
     }
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+      screenStreamRef.current = null;
+    }
+    cameraTrackBackupRef.current = null;
+    screenSharingRef.current = false;
+    setIsScreenSharing(false);
     for (const [, conn] of pcsRef.current.entries()) {
       try {
         conn.onicecandidate = null;
@@ -443,13 +470,14 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     return conn;
   }, [ensureTimerRunning, notify, room, triggerIceRestart]);
 
-  const sendMediaState = useCallback((muted, camOff) => {
+  const sendMediaState = useCallback((muted, camOff, sharing = screenSharingRef.current) => {
     if (!callIdRef.current) return;
     socket.send({
       type: 'CALL_MEDIA_STATE',
       callId: callIdRef.current,
       muted,
       camOff,
+      screenSharing: Boolean(sharing),
     });
   }, []);
 
@@ -644,6 +672,93 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     }
   }, [notify]);
 
+  const stopScreenShare = useCallback(async () => {
+    if (!screenSharingRef.current && !screenStreamRef.current) return;
+    screenSharingRef.current = false;
+    setIsScreenSharing(false);
+
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        try { t.stop(); } catch {}
+      });
+      screenStreamRef.current = null;
+    }
+
+    const camTrack = cameraTrackBackupRef.current;
+    cameraTrackBackupRef.current = null;
+
+    if (camTrack && camTrack.readyState === 'live') {
+      camTrack.enabled = !camOffRef.current;
+      for (const [, conn] of pcsRef.current.entries()) {
+        const sender = conn.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) {
+          try { await sender.replaceTrack(camTrack); } catch {}
+        }
+      }
+      if (localStreamRef.current) {
+        const audioTracks = localStreamRef.current.getAudioTracks();
+        setLocalVideoStream(new MediaStream([...audioTracks, camTrack]));
+      }
+    } else if (localStreamRef.current) {
+      setLocalVideoStream(new MediaStream(localStreamRef.current.getTracks()));
+    }
+    sendMediaState(mutedRef.current, camOffRef.current, false);
+    notify('Screen share stopped');
+  }, [notify, sendMediaState]);
+
+  const toggleScreenShare = useCallback(async () => {
+    if (screenSharingRef.current) {
+      await stopScreenShare();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      notify('Is browser/device par screen share supported nahi hai.');
+      return;
+    }
+    try {
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 15, max: 30 } },
+        audio: false,
+      });
+      const screenTrack = displayStream.getVideoTracks()[0];
+      if (!screenTrack) return;
+
+      // Backup current camera track so we can restore cleanly on stop
+      const curCamTrack = localStreamRef.current?.getVideoTracks?.()?.[0] || null;
+      cameraTrackBackupRef.current = curCamTrack;
+      screenStreamRef.current = displayStream;
+      screenSharingRef.current = true;
+      setIsScreenSharing(true);
+
+      // Replace video track across ALL peers in the call (1-on-1 & group!)
+      for (const [, conn] of pcsRef.current.entries()) {
+        const sender = conn.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) {
+          await sender.replaceTrack(screenTrack);
+        } else {
+          conn.addTrack(screenTrack, displayStream);
+        }
+      }
+
+      // Show screen share in local preview tile (unmirrored!)
+      const audioTracks = localStreamRef.current?.getAudioTracks?.() || [];
+      setLocalVideoStream(new MediaStream([...audioTracks, screenTrack]));
+
+      // Auto-restore camera when user clicks browser's native "Stop sharing" button
+      screenTrack.onended = () => {
+        stopScreenShare();
+      };
+
+      sendMediaState(mutedRef.current, false, true);
+      notify('🖥️ Screen share started');
+    } catch (err) {
+      if (err?.name !== 'NotAllowedError' && err?.name !== 'AbortError') {
+        notify('Screen share failed: ' + (err.message || 'Unknown error'));
+      }
+    }
+  }, [notify, sendMediaState, stopScreenShare]);
+
   useEffect(() => {
     const offs = [
       socket.on('CALL_CREATED', (data) => {
@@ -806,7 +921,11 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         if (data.callId && callIdRef.current && data.callId !== callIdRef.current) return;
         setPeerMedia((prev) => ({
           ...prev,
-          [data.username]: { muted: Boolean(data.muted), camOff: Boolean(data.camOff) },
+          [data.username]: {
+            muted: Boolean(data.muted),
+            camOff: Boolean(data.camOff),
+            screenSharing: Boolean(data.screenSharing),
+          },
         }));
       }),
 
@@ -883,6 +1002,8 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     toggleMute,
     toggleCam,
     switchCamera,
+    isScreenSharing,
+    toggleScreenShare,
   };
 }
 
@@ -897,6 +1018,7 @@ function VideoTile({
   connStatus = 'connected',
   isLocal = false,
   mirror = false,
+  screenSharing = false,
   isVideoCall = true,
   muted = false,
   camOff = false,
@@ -976,7 +1098,7 @@ function VideoTile({
           playsInline
           webkit-playsinline="true"
           muted
-          className={`gc-video ${mirror ? 'mirror' : ''} ${hasFrames ? 'ready' : 'loading'}`}
+          className={`gc-video ${mirror && !screenSharing ? 'mirror' : ''} ${screenSharing ? 'screen' : ''} ${hasFrames ? 'ready' : 'loading'}`}
         />
       )}
       {(!shouldShowVideoEl || !hasFrames) && (
@@ -991,6 +1113,7 @@ function VideoTile({
       )}
       <div className="gc-tile-label">
         <span>{label}</span>
+        {screenSharing && <span className="gc-muted-dot" title="Sharing screen">🖥️</span>}
         {muted && <span className="gc-muted-dot" title="Muted">🔇</span>}
       </div>
     </div>
@@ -1122,6 +1245,8 @@ export function GroupCallOverlay({
   onToggleMute,
   onToggleCam,
   onSwitchCamera,
+  isScreenSharing = false,
+  onToggleScreenShare,
   onAddParticipant,
 }) {
   const [pipPos, setPipPos] = useState(null);
@@ -1363,16 +1488,18 @@ export function GroupCallOverlay({
                     isVideoCall={true}
                     muted={peerMedia[remotePeers[0]]?.muted}
                     camOff={peerMedia[remotePeers[0]]?.camOff}
+                    screenSharing={peerMedia[remotePeers[0]]?.screenSharing}
                   />
                   <div className="gc-self-pip">
                     <VideoTile
                       name={myUsername}
                       stream={localVideoStream}
                       isLocal
-                      mirror={facingMode === 'user'}
+                      mirror={facingMode === 'user' && !isScreenSharing}
+                      screenSharing={isScreenSharing}
                       isVideoCall={true}
                       muted={isMuted}
-                      camOff={isCamOff}
+                      camOff={isCamOff && !isScreenSharing}
                     />
                   </div>
                 </div>
@@ -1389,16 +1516,18 @@ export function GroupCallOverlay({
                       isVideoCall={true}
                       muted={peerMedia[peer]?.muted}
                       camOff={peerMedia[peer]?.camOff}
+                      screenSharing={peerMedia[peer]?.screenSharing}
                     />
                   ))}
                   <VideoTile
                     name={myUsername}
                     stream={localVideoStream}
                     isLocal
-                    mirror={facingMode === 'user'}
+                    mirror={facingMode === 'user' && !isScreenSharing}
+                    screenSharing={isScreenSharing}
                     isVideoCall={true}
                     muted={isMuted}
-                    camOff={isCamOff}
+                    camOff={isCamOff && !isScreenSharing}
                   />
                 </div>
               )
@@ -1470,6 +1599,15 @@ export function GroupCallOverlay({
                   {isVideo && isActive && (
                     <button className="gc-ctrl" onClick={onSwitchCamera} title="Switch front/back camera">
                       <FlipCamIcon />
+                    </button>
+                  )}
+                  {isVideo && isActive && onToggleScreenShare && (
+                    <button
+                      className={`gc-ctrl ${isScreenSharing ? 'share-active' : ''}`}
+                      onClick={onToggleScreenShare}
+                      title={isScreenSharing ? 'Stop screen share' : 'Share screen'}
+                    >
+                      <ScreenShareIcon active={isScreenSharing} />
                     </button>
                   )}
                   <button className="gc-ctrl add" onClick={() => setShowAddModal(true)} title="Add friend to this call">

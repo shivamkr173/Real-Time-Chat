@@ -192,6 +192,8 @@ function sanitizeUser(user, { includeEmail = true } = {}) {
     dob: user.dob || '',
     gender: user.gender || 'Prefer not to say',
     emailVerified: user.emailVerified !== false,
+    authProvider: user.authProvider || 'local',
+    profileCompleted: user.profileCompleted !== false,
     role: user.role,
     banned: user.banned,
     bio: user.bio || '',

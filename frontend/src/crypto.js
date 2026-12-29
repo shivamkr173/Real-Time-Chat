@@ -23,19 +23,48 @@ export function isCryptoAvailable() {
   return Boolean(window.crypto && window.crypto.subtle);
 }
 
-export async function ensureKeyPair(username) {
-  if (!isCryptoAvailable()) return null;
-  const storageKey = `krcc_e2ee_${username}`;
-  const saved = localStorage.getItem(storageKey);
-  if (saved) {
-    try {
-      const parsed = JSON.parse(saved);
-      if (parsed.publicKeyJwk && parsed.privateKeyJwk) {
-        return parsed;
-      }
-    } catch {}
+export function keysMatch(a, b) {
+  if (!a || !b) return false;
+  return Boolean(a.x && a.y && b.x && b.y && a.x === b.x && a.y === b.y);
+}
+
+function readBundle(storageKey) {
+  try {
+    const saved = localStorage.getItem(storageKey);
+    if (!saved) return null;
+    const parsed = JSON.parse(saved);
+    if (parsed?.publicKeyJwk && parsed?.privateKeyJwk) return parsed;
+  } catch {}
+  return null;
+}
+
+export async function ensureKeyPair(username, legacyAlias = null) {
+  if (!isCryptoAvailable() || !username) return null;
+  const canonicalKey = `krcc_e2ee_${username.trim().toLowerCase()}`;
+  const exactKey = `krcc_e2ee_${username.trim()}`;
+
+  // 1. Reuse existing canonical or exact-case key
+  const existing = readBundle(canonicalKey) || readBundle(exactKey);
+  if (existing) {
+    if (!readBundle(canonicalKey)) {
+      try { localStorage.setItem(canonicalKey, JSON.stringify(existing)); } catch {}
+    }
+    return existing;
   }
 
+  // 2. Migrate legacy email-prefix key if user previously logged in with Gmail
+  if (legacyAlias) {
+    const aliasClean = String(legacyAlias).trim();
+    const aliasBundle =
+      readBundle(`krcc_e2ee_${aliasClean}`) ||
+      readBundle(`krcc_e2ee_${aliasClean.toLowerCase()}`);
+    if (aliasBundle) {
+      try { localStorage.setItem(canonicalKey, JSON.stringify(aliasBundle)); } catch {}
+      return aliasBundle;
+    }
+  }
+
+  // 3. Otherwise generate a fresh ECDH P-256 key pair
   const keyPair = await window.crypto.subtle.generateKey(
     { name: 'ECDH', namedCurve: 'P-256' },
     true,
@@ -45,8 +74,31 @@ export async function ensureKeyPair(username) {
   const publicKeyJwk = await window.crypto.subtle.exportKey('jwk', keyPair.publicKey);
   const privateKeyJwk = await window.crypto.subtle.exportKey('jwk', keyPair.privateKey);
   const bundle = { publicKeyJwk, privateKeyJwk };
-  localStorage.setItem(storageKey, JSON.stringify(bundle));
+  try { localStorage.setItem(canonicalKey, JSON.stringify(bundle)); } catch {}
   return bundle;
+}
+
+// Collect all locally saved E2EE private keys so older messages encrypted
+// before the email-prefix key bug can still be decrypted on the same browser.
+export function getLocalPrivateKeys(primaryPrivateJwk = null) {
+  const seen = new Set();
+  const list = [];
+  const push = (jwk) => {
+    if (!jwk || !jwk.d || seen.has(jwk.d)) return;
+    seen.add(jwk.d);
+    list.push(jwk);
+  };
+  push(primaryPrivateJwk);
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('krcc_e2ee_')) {
+        const b = readBundle(k);
+        if (b?.privateKeyJwk) push(b.privateKeyJwk);
+      }
+    }
+  } catch {}
+  return list;
 }
 
 export async function deriveSharedKey(myPrivateKeyJwk, peerPublicKeyJwk) {

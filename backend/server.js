@@ -121,7 +121,20 @@ async function notifyFriendsPresence(username, online) {
   const user = await db.findUser(username);
   if (!user) return;
   for (const friend of user.friends || []) {
-    sendToUsername(friend, { type: 'FRIEND_PRESENCE', username, online });
+    sendToUsername(friend, {
+      type: 'FRIEND_PRESENCE',
+      username,
+      online,
+      publicKey: user.publicKey || null,
+    });
+  }
+}
+
+async function notifyFriendsKeyUpdated(username, publicKey) {
+  const user = await db.findUser(username);
+  if (!user || !publicKey) return;
+  for (const friend of user.friends || []) {
+    sendToUsername(friend, { type: 'FRIEND_KEY_UPDATED', username, publicKey });
   }
 }
 
@@ -1424,6 +1437,7 @@ wss.on('connection', (ws) => {
 
         if (data.publicKey) {
           await db.updateUser(user.username, { publicKey: data.publicKey });
+          notifyFriendsKeyUpdated(user.username, data.publicKey).catch(() => {});
         }
 
         const wasOnline = isUserOnline(user.username);

@@ -39,12 +39,12 @@ export default function App() {
       try {
         const data = await apiFetch('/api/auth/me', { token: savedToken });
         const keyBundle = await ensureKeyPair(data.user.username);
-        if (keyBundle?.publicKeyJwk && !data.user.publicKey) {
+        if (keyBundle?.publicKeyJwk && !keysMatch(keyBundle.publicKeyJwk, data.user.publicKey)) {
           await apiFetch('/api/auth/public-key', {
             method: 'POST',
             token: savedToken,
             body: { publicKey: keyBundle.publicKeyJwk },
-          });
+          }).catch(() => {});
         }
         connectSocketSession(savedToken, savedRoom, keyBundle?.publicKeyJwk);
         setSession({

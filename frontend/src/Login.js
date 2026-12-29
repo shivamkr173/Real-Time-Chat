@@ -84,18 +84,23 @@ export default function Login({ onLogin }) {
     setInfo('');
     setLoading(true);
     try {
-      const keyBundle = await ensureKeyPair(id.split('@')[0]);
       const data = await apiFetch('/api/auth/login', {
         method: 'POST',
         body: {
           identifier: id,
           password,
-          publicKey: keyBundle?.publicKeyJwk || null,
         },
       });
-      const userKeyBundle = data.user?.username && data.user.username !== id.split('@')[0]
-        ? await ensureKeyPair(data.user.username)
-        : keyBundle;
+      const canonicalUsername = data.user?.username || id.split('@')[0];
+      const legacyAlias = id.includes('@') ? id.split('@')[0] : null;
+      const userKeyBundle = await ensureKeyPair(canonicalUsername, legacyAlias);
+      if (userKeyBundle?.publicKeyJwk && data.token) {
+        apiFetch('/api/auth/public-key', {
+          method: 'POST',
+          token: data.token,
+          body: { publicKey: userKeyBundle.publicKeyJwk },
+        }).catch(() => {});
+      }
       finishAuth({ ...data, _keyBundle: userKeyBundle });
     } catch (err) {
       if (err.message?.toLowerCase().includes('not verified')) {
@@ -165,17 +170,22 @@ export default function Login({ onLogin }) {
     setInfo('');
     setLoading(true);
     try {
-      const tempKey = username.trim() || targetEmail.split('@')[0];
-      const keyBundle = await ensureKeyPair(tempKey);
       const data = await apiFetch('/api/auth/verify-email', {
         method: 'POST',
         body: {
           email: targetEmail,
           otp: otp.trim(),
-          publicKey: keyBundle?.publicKeyJwk || null,
         },
       });
-      const userKeyBundle = data.user?.username ? await ensureKeyPair(data.user.username) : keyBundle;
+      const canonicalUsername = data.user?.username || username.trim() || targetEmail.split('@')[0];
+      const userKeyBundle = await ensureKeyPair(canonicalUsername, targetEmail.split('@')[0]);
+      if (userKeyBundle?.publicKeyJwk && data.token) {
+        apiFetch('/api/auth/public-key', {
+          method: 'POST',
+          token: data.token,
+          body: { publicKey: userKeyBundle.publicKeyJwk },
+        }).catch(() => {});
+      }
       finishAuth({ ...data, _keyBundle: userKeyBundle });
     } catch (err) {
       setError(err.message || 'OTP verification failed.');

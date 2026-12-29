@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import socket from './socket';
 import { apiFetch } from './api';
-import { deriveSharedKey, deriveRoomKey, encryptText, decryptText } from './crypto';
+import { deriveSharedKey, deriveRoomKey, encryptText, decryptText, getLocalPrivateKeys } from './crypto';
 import PostsPanel from './PostsPanel';
 import { useGroupWebRTC, GroupCallOverlay } from './GroupCall';
 import './Chat.css';
@@ -293,32 +293,54 @@ export default function ChatRoom({
 
   // Helper to decrypt a DM payload
   const decryptDmItem = useCallback(async (d, peerUsername) => {
-    let peerPubKey = null;
-    if (d.sender === username) {
-      peerPubKey = d.recipientPubKey;
-    } else {
-      peerPubKey = d.senderPubKey;
-    }
-    if (!peerPubKey) {
-      const f = friends.find((fr) => fr.username === peerUsername);
-      peerPubKey = f?.publicKey || null;
-    }
-    if (!peerPubKey) {
+    const candidatePeerKeys = [];
+    const pushPeerKey = (k) => {
+      if (!k || !k.x || !k.y) return;
+      if (candidatePeerKeys.some((x) => x.x === k.x && x.y === k.y)) return;
+      candidatePeerKeys.push(k);
+    };
+
+    pushPeerKey(d.sender === username ? d.recipientPubKey : d.senderPubKey);
+    const friendObj = friends.find((fr) => fr.username === peerUsername);
+    pushPeerKey(friendObj?.publicKey);
+    if (!candidatePeerKeys.length) {
       try {
         const res = await apiFetch(`/api/users/${encodeURIComponent(peerUsername)}/key`, { token });
-        peerPubKey = res.publicKey;
+        pushPeerKey(res.publicKey);
       } catch {}
     }
 
+    const myPrivKeys = getLocalPrivateKeys(keyBundle?.privateKeyJwk);
     let plainText = '';
     let plainFile = null;
-    if (keyBundle?.privateKeyJwk && peerPubKey) {
-      const sharedKey = await deriveSharedKey(keyBundle.privateKeyJwk, peerPubKey);
-      if (d.ciphertext && d.iv) {
-        plainText = (await decryptText(sharedKey, d.ciphertext, d.iv)) || '🔒 [Encrypted — unable to decrypt with current key]';
+
+    if (myPrivKeys.length && candidatePeerKeys.length) {
+      let decryptedAny = false;
+      for (const priv of myPrivKeys) {
+        for (const pub of candidatePeerKeys) {
+          try {
+            const sharedKey = await deriveSharedKey(priv, pub);
+            if (!sharedKey) continue;
+            let t = '';
+            let f = null;
+            if (d.ciphertext && d.iv) {
+              t = await decryptText(sharedKey, d.ciphertext, d.iv);
+              if (t === null) continue;
+            }
+            if (d.fileCiphertext && d.fileIv) {
+              f = await decryptText(sharedKey, d.fileCiphertext, d.fileIv);
+              if (!d.ciphertext && f === null) continue;
+            }
+            plainText = t || '';
+            plainFile = f;
+            decryptedAny = true;
+            break;
+          } catch {}
+        }
+        if (decryptedAny) break;
       }
-      if (d.fileCiphertext && d.fileIv) {
-        plainFile = await decryptText(sharedKey, d.fileCiphertext, d.fileIv);
+      if (!decryptedAny) {
+        plainText = '🔒 [Old encrypted message — different device key]';
       }
     } else {
       plainText = '🔒 [Encrypted message — key unavailable]';
@@ -389,7 +411,17 @@ export default function ChatRoom({
         setOutgoingReqs(d.outgoingRequests || []);
       }),
       socket.on('FRIEND_PRESENCE', (d) => {
-        setFriends((prev) => prev.map((f) => (f.username === d.username ? { ...f, online: d.online } : f)));
+        setFriends((prev) => prev.map((f) => (
+          f.username === d.username
+            ? { ...f, online: d.online, ...(d.publicKey ? { publicKey: d.publicKey } : {}) }
+            : f
+        )));
+      }),
+      socket.on('FRIEND_KEY_UPDATED', (d) => {
+        if (!d.username || !d.publicKey) return;
+        setFriends((prev) => prev.map((f) => (
+          f.username === d.username ? { ...f, publicKey: d.publicKey } : f
+        )));
       }),
       socket.on('FRIEND_NOTIFICATION', (d) => {
         if (d.action === 'request') showToast(`👋 ${d.from} sent you a friend request!`);
@@ -421,6 +453,16 @@ export default function ChatRoom({
     const peer = friendObj.username;
     setActiveChat({ type: 'dm', peer });
     setUnreadDms((prev) => ({ ...prev, [peer]: 0 }));
+    // Always fetch latest E2EE public key for this friend so we never encrypt with a stale key
+    apiFetch(`/api/users/${encodeURIComponent(peer)}/key`, { token })
+      .then((kRes) => {
+        if (kRes?.publicKey) {
+          setFriends((prev) => prev.map((f) => (
+            f.username === peer ? { ...f, publicKey: kRes.publicKey } : f
+          )));
+        }
+      })
+      .catch(() => {});
     try {
       const res = await apiFetch(`/api/dm/${encodeURIComponent(peer)}`, { token });
       const decryptedList = await Promise.all((res.messages || []).map((m) => decryptDmItem(m, peer)));

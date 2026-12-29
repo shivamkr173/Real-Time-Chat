@@ -252,14 +252,16 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                   <div className="stat-card">
                     <span className="stat-label">Total Users</span>
                     <span className="stat-val">{data.stats.totalUsers}</span>
+                    <span className="stat-sub" style={{ color: '#6bcb77' }}>✓ {data.stats.verifiedUsers ?? data.stats.totalUsers} verified</span>
                   </div>
                   <div className="stat-card green">
                     <span className="stat-label">Online Now</span>
                     <span className="stat-val">{data.stats.onlineUsers}</span>
                   </div>
                   <div className="stat-card cyan">
-                    <span className="stat-label">Active Rooms</span>
-                    <span className="stat-val">{data.stats.totalRooms}</span>
+                    <span className="stat-label">Posts &amp; Highlights</span>
+                    <span className="stat-val">{data.stats.totalPosts || 0}</span>
+                    <span className="stat-sub" style={{ color: '#ffd93d' }}>⭐ {data.stats.highlightedPosts || 0} highlighted</span>
                   </div>
                   <div className="stat-card">
                     <span className="stat-label">Room Messages</span>
@@ -268,11 +270,14 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                   <div className="stat-card purple">
                     <span className="stat-label">Encrypted DMs (E2EE)</span>
                     <span className="stat-val">{data.stats.totalEncryptedDms}</span>
-                    <span className="stat-sub">🔒 Ciphertext only — unreadable by server/admin</span>
+                    <span className="stat-sub">🔒 Ciphertext only — unreadable</span>
                   </div>
                   <div className="stat-card red">
-                    <span className="stat-label">Banned Users</span>
-                    <span className="stat-val">{data.stats.bannedUsers}</span>
+                    <span className="stat-label">System Status</span>
+                    <span className="stat-val" style={{ fontSize: 16 }}>{data.database || 'Active'}</span>
+                    <span className="stat-sub" style={{ color: data.emailConfigured ? '#6bcb77' : '#ffd93d' }}>
+                      {data.emailConfigured ? '📧 Gmail SMTP Active' : '⚠️ SMTP Not Set'}
+                    </span>
                   </div>
                 </div>
 
@@ -330,11 +335,11 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                   <table className="admin-table">
                     <thead>
                       <tr>
-                        <th>User</th>
+                        <th>User &amp; Gmail</th>
+                        <th>Verified</th>
                         <th>Status</th>
                         <th>Role</th>
-                        <th>Friends</th>
-                        <th>E2EE Key</th>
+                        <th>Gender / DOB</th>
                         <th>Actions</th>
                       </tr>
                     </thead>
@@ -342,8 +347,16 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                       {filteredUsers.map((u) => (
                         <tr key={u.username}>
                           <td>
-                            <strong>{u.username}</strong>
+                            <strong>{u.name || u.username}</strong> <span className="muted-txt">@{u.username}</span>
                             {u.banned && <span className="tag-banned">BANNED</span>}
+                            <div className="muted-txt" style={{ fontSize: 11 }}>{u.email || '—'}</div>
+                          </td>
+                          <td>
+                            {u.emailVerified !== false ? (
+                              <span style={{ color: '#6bcb77', fontSize: 12, fontWeight: 600 }}>✓ Verified</span>
+                            ) : (
+                              <span style={{ color: '#ffd93d', fontSize: 12, fontWeight: 600 }}>⏳ Pending</span>
+                            )}
                           </td>
                           <td>
                             <span className={`status-dot ${u.online ? 'on' : 'off'}`} />
@@ -352,11 +365,30 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                           <td>
                             <span className={`role-tag ${u.role}`}>{u.role}</span>
                           </td>
-                          <td>{u.friendCount}</td>
-                          <td>{u.publicKey ? '🔒 Active' : '—'}</td>
+                          <td className="muted-txt">
+                            {u.gender || '—'}<br />{u.dob || '—'}
+                          </td>
                           <td className="action-cells">
                             {u.username !== currentUser.username ? (
                               <>
+                                <button
+                                  className={`tbl-btn ${u.emailVerified === false ? 'green' : ''}`}
+                                  onClick={async () => {
+                                    try {
+                                      await apiFetch(`/api/admin/users/${encodeURIComponent(u.username)}/verify`, {
+                                        method: 'POST',
+                                        token,
+                                        body: { verified: u.emailVerified === false },
+                                      });
+                                      showToast(`${u.username} verification updated`);
+                                      loadOverview();
+                                    } catch (err) {
+                                      setError(err.message);
+                                    }
+                                  }}
+                                >
+                                  {u.emailVerified === false ? 'Verify' : 'Unverify'}
+                                </button>
                                 <button
                                   className="tbl-btn"
                                   onClick={() => handleRoleToggle(u)}

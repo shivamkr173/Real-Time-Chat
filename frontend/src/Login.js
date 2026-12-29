@@ -5,17 +5,40 @@ import { ensureKeyPair } from './crypto';
 import './Login.css';
 
 const PRESET_ROOMS = ['general', 'dev-talk', 'design', 'gaming', 'random'];
+const GENDERS = ['Male', 'Female', 'Other', 'Prefer not to say'];
 
 export default function Login({ onLogin }) {
-  const [mode, setMode] = useState('login'); // 'login' | 'register'
-  const [username, setUsername] = useState('');
+  // mode: 'login' | 'register' | 'verify' | 'forgot' | 'reset'
+  const [mode, setMode] = useState('login');
+
+  // Shared / Login fields
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
+
+  // Register fields
+  const [fullName, setFullName] = useState('');
+  const [username, setUsername] = useState('');
+  const [email, setEmail] = useState('');
+  const [dob, setDob] = useState('');
+  const [gender, setGender] = useState('Male');
+  const [confirmPassword, setConfirmPassword] = useState('');
+
+  // Verify / Reset OTP fields
+  const [pendingEmail, setPendingEmail] = useState('');
+  const [otp, setOtp] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+
+  // Room picker
   const [room, setRoom] = useState('general');
   const [customRoom, setCustomRoom] = useState('');
   const [useCustom, setUseCustom] = useState(false);
+
+  // Status
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
   const [connected, setConnected] = useState(socket._connected);
 
   useEffect(() => {
@@ -26,51 +49,212 @@ export default function Login({ onLogin }) {
 
   const activeRoom = useCustom ? customRoom.trim() : room;
 
-  const handleSubmit = async () => {
-    const name = username.trim();
-    if (!name) return setError('Please enter a username.');
-    if (name.length < 2) return setError('Username must be at least 2 characters.');
-    if (!password || password.length < 4) return setError('Password must be at least 4 characters.');
+  const finishAuth = (data) => {
+    onLogin({
+      token: data.token,
+      user: data.user,
+      rooms: data.rooms || [],
+      blockedWords: data.blockedWords || [],
+      room: activeRoom || 'general',
+      keyBundle: data._keyBundle || null,
+    });
+  };
+
+  const handleLogin = async () => {
+    const id = identifier.trim();
+    if (!id) return setError('Please enter your Gmail or username.');
+    if (!password) return setError('Please enter your password.');
     if (!activeRoom) return setError('Please select or enter a room name.');
 
     setError('');
+    setInfo('');
     setLoading(true);
     try {
-      const keyBundle = await ensureKeyPair(name);
-      const endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/login';
-      const data = await apiFetch(endpoint, {
+      const keyBundle = await ensureKeyPair(id.split('@')[0]);
+      const data = await apiFetch('/api/auth/login', {
         method: 'POST',
         body: {
-          username: name,
+          identifier: id,
           password,
           publicKey: keyBundle?.publicKeyJwk || null,
         },
       });
-
-      onLogin({
-        token: data.token,
-        user: data.user,
-        rooms: data.rooms || [],
-        blockedWords: data.blockedWords || [],
-        room: activeRoom,
-        keyBundle,
-      });
+      const userKeyBundle = data.user?.username && data.user.username !== id.split('@')[0]
+        ? await ensureKeyPair(data.user.username)
+        : keyBundle;
+      finishAuth({ ...data, _keyBundle: userKeyBundle });
     } catch (err) {
-      setError(err.message || 'Authentication failed.');
+      if (err.message?.toLowerCase().includes('not verified')) {
+        setPendingEmail(id.includes('@') ? id : '');
+        setMode('verify');
+        setInfo('Enter the 6-digit OTP sent to your Gmail, or click Resend OTP.');
+      }
+      setError(err.message || 'Sign in failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRegister = async () => {
+    const cleanName = fullName.trim();
+    const cleanUser = username.trim();
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (cleanName.length < 2) return setError('Please enter your full name.');
+    if (cleanUser.length < 2) return setError('Username must be at least 2 characters.');
+    if (!/^[a-z0-9._%+-]+@gmail\.com$/.test(cleanEmail)) {
+      return setError('Please enter a valid @gmail.com address.');
+    }
+    if (!dob) return setError('Please select your Date of Birth.');
+    if (!gender) return setError('Please select your gender.');
+    if (!password || password.length < 6) return setError('Password must be at least 6 characters.');
+    if (password !== confirmPassword) return setError('Passwords do not match.');
+
+    setError('');
+    setInfo('');
+    setLoading(true);
+    try {
+      const keyBundle = await ensureKeyPair(cleanUser);
+      const data = await apiFetch('/api/auth/register', {
+        method: 'POST',
+        body: {
+          name: cleanName,
+          username: cleanUser,
+          email: cleanEmail,
+          dob,
+          gender,
+          password,
+          confirmPassword,
+          publicKey: keyBundle?.publicKeyJwk || null,
+        },
+      });
+      setPendingEmail(data.email || cleanEmail);
+      setOtp('');
+      setMode('verify');
+      setInfo(data.message || `Verification OTP sent to ${cleanEmail}.`);
+      if (data.emailSent === false) {
+        setError(data.message);
+      }
+    } catch (err) {
+      setError(err.message || 'Registration failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyOtp = async () => {
+    const targetEmail = (pendingEmail || email || identifier).trim();
+    if (!targetEmail) return setError('Please enter your Gmail address.');
+    if (!otp.trim() || otp.trim().length !== 6) return setError('Enter the 6-digit OTP code.');
+
+    setError('');
+    setInfo('');
+    setLoading(true);
+    try {
+      const tempKey = username.trim() || targetEmail.split('@')[0];
+      const keyBundle = await ensureKeyPair(tempKey);
+      const data = await apiFetch('/api/auth/verify-email', {
+        method: 'POST',
+        body: {
+          email: targetEmail,
+          otp: otp.trim(),
+          publicKey: keyBundle?.publicKeyJwk || null,
+        },
+      });
+      const userKeyBundle = data.user?.username ? await ensureKeyPair(data.user.username) : keyBundle;
+      finishAuth({ ...data, _keyBundle: userKeyBundle });
+    } catch (err) {
+      setError(err.message || 'OTP verification failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    const targetEmail = (pendingEmail || email || identifier).trim();
+    if (!targetEmail) return setError('Enter your Gmail address first.');
+    setError('');
+    setInfo('');
+    setLoading(true);
+    try {
+      const data = await apiFetch('/api/auth/resend-otp', {
+        method: 'POST',
+        body: { email: targetEmail },
+      });
+      setInfo(data.message || 'OTP resent!');
+    } catch (err) {
+      setError(err.message || 'Could not resend OTP.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleForgotSend = async () => {
+    const targetEmail = (pendingEmail || identifier).trim().toLowerCase();
+    if (!targetEmail.includes('@')) return setError('Enter your registered Gmail address.');
+    setError('');
+    setInfo('');
+    setLoading(true);
+    try {
+      const data = await apiFetch('/api/auth/forgot-password', {
+        method: 'POST',
+        body: { email: targetEmail },
+      });
+      setPendingEmail(targetEmail);
+      setOtp('');
+      setMode('reset');
+      setInfo(data.message || 'Reset OTP sent to your Gmail.');
+    } catch (err) {
+      setError(err.message || 'Could not send reset OTP.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResetPassword = async () => {
+    if (!otp.trim()) return setError('Enter the 6-digit OTP.');
+    if (!newPassword || newPassword.length < 6) return setError('New password must be at least 6 characters.');
+    if (newPassword !== confirmNewPassword) return setError('Passwords do not match.');
+
+    setError('');
+    setInfo('');
+    setLoading(true);
+    try {
+      const data = await apiFetch('/api/auth/reset-password', {
+        method: 'POST',
+        body: {
+          email: pendingEmail,
+          otp: otp.trim(),
+          newPassword,
+          confirmPassword: confirmNewPassword,
+        },
+      });
+      setMode('login');
+      setIdentifier(pendingEmail);
+      setPassword('');
+      setInfo(data.message || 'Password reset! You can now sign in.');
+    } catch (err) {
+      setError(err.message || 'Reset failed.');
     } finally {
       setLoading(false);
     }
   };
 
   const handleKey = (e) => {
-    if (e.key === 'Enter') handleSubmit();
+    if (e.key !== 'Enter') return;
+    if (mode === 'login') handleLogin();
+    if (mode === 'register') handleRegister();
+    if (mode === 'verify') handleVerifyOtp();
+    if (mode === 'forgot') handleForgotSend();
+    if (mode === 'reset') handleResetPassword();
   };
 
   const fillAdminDemo = () => {
     setMode('login');
-    setUsername('admin');
+    setIdentifier('admin');
     setPassword('admin123');
     setError('');
+    setInfo('');
   };
 
   return (
@@ -83,13 +267,10 @@ export default function Login({ onLogin }) {
       <div className="login-card">
         <div className="login-brand">
           <div className="brand-icon">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
               <path
                 d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+                stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
               />
             </svg>
           </div>
@@ -101,136 +282,344 @@ export default function Login({ onLogin }) {
         </div>
 
         <h1 className="login-heading">
-          {mode === 'login' ? <>Welcome<br />back</> : <>Create<br />account</>}
+          {mode === 'login' && 'Welcome back'}
+          {mode === 'register' && 'Create account'}
+          {mode === 'verify' && 'Verify Gmail'}
+          {mode === 'forgot' && 'Reset password'}
+          {mode === 'reset' && 'Set new password'}
         </h1>
         <p className="login-sub">
-          {mode === 'login'
-            ? 'Sign in for E2EE private chats, friends & rooms.'
-            : 'Register to get your ECDH encryption keys.'}
+          {mode === 'login' && 'Verified Gmail login for rooms, E2EE DMs, posts & calls.'}
+          {mode === 'register' && 'Sign up with Gmail — OTP verification required to enter.'}
+          {mode === 'verify' && 'Enter the 6-digit OTP sent to your Gmail address.'}
+          {mode === 'forgot' && 'Enter your Gmail address to receive a reset OTP.'}
+          {mode === 'reset' && `Enter the OTP sent to ${pendingEmail}.`}
         </p>
 
-        <div className="auth-tabs">
-          <button
-            type="button"
-            className={`auth-tab ${mode === 'login' ? 'active' : ''}`}
-            onClick={() => { setMode('login'); setError(''); }}
-          >
-            Sign In
-          </button>
-          <button
-            type="button"
-            className={`auth-tab ${mode === 'register' ? 'active' : ''}`}
-            onClick={() => { setMode('register'); setError(''); }}
-          >
-            Create Account
-          </button>
-        </div>
+        {(mode === 'login' || mode === 'register') && (
+          <div className="auth-tabs">
+            <button
+              type="button"
+              className={`auth-tab ${mode === 'login' ? 'active' : ''}`}
+              onClick={() => { setMode('login'); setError(''); setInfo(''); }}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              className={`auth-tab ${mode === 'register' ? 'active' : ''}`}
+              onClick={() => { setMode('register'); setError(''); setInfo(''); }}
+            >
+              Create Account
+            </button>
+          </div>
+        )}
 
         <div className="login-fields">
-          <div className="field-group">
-            <label className="field-label">Username</label>
-            <input
-              className="field-input"
-              type="text"
-              placeholder="e.g. Shivam"
-              value={username}
-              onChange={(e) => { setUsername(e.target.value); setError(''); }}
-              onKeyDown={handleKey}
-              maxLength={20}
-              autoFocus
-            />
-          </div>
+          {mode === 'login' && (
+            <>
+              <div className="field-group">
+                <label className="field-label">Gmail or Username</label>
+                <input
+                  className="field-input"
+                  type="text"
+                  placeholder="yourname@gmail.com or username"
+                  value={identifier}
+                  onChange={(e) => { setIdentifier(e.target.value); setError(''); }}
+                  onKeyDown={handleKey}
+                  autoFocus
+                />
+              </div>
 
-          <div className="field-group">
-            <div className="label-row">
-              <label className="field-label">Password</label>
-              <button
-                type="button"
-                className="demo-admin-btn"
-                onClick={fillAdminDemo}
-                title="Fill default admin credentials (admin / admin123)"
-              >
-                Demo Admin
-              </button>
-            </div>
-            <div className="pass-wrap">
-              <input
-                className="field-input pass-input"
-                type={showPass ? 'text' : 'password'}
-                placeholder="Enter password"
-                value={password}
-                onChange={(e) => { setPassword(e.target.value); setError(''); }}
-                onKeyDown={handleKey}
-                maxLength={64}
-              />
-              <button
-                type="button"
-                className="pass-toggle"
-                onClick={() => setShowPass((v) => !v)}
-              >
-                {showPass ? 'Hide' : 'Show'}
-              </button>
-            </div>
-          </div>
+              <div className="field-group">
+                <div className="label-row">
+                  <label className="field-label">Password</label>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button type="button" className="link-mini-btn" onClick={() => { setMode('forgot'); setPendingEmail(identifier.includes('@') ? identifier : ''); setError(''); setInfo(''); }}>
+                      Forgot?
+                    </button>
+                    <button type="button" className="demo-admin-btn" onClick={fillAdminDemo} title="admin / admin123">
+                      Admin
+                    </button>
+                  </div>
+                </div>
+                <div className="pass-wrap">
+                  <input
+                    className="field-input pass-input"
+                    type={showPass ? 'text' : 'password'}
+                    placeholder="Enter password"
+                    value={password}
+                    onChange={(e) => { setPassword(e.target.value); setError(''); }}
+                    onKeyDown={handleKey}
+                  />
+                  <button type="button" className="pass-toggle" onClick={() => setShowPass((v) => !v)}>
+                    {showPass ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              </div>
 
-          <div className="field-group">
-            <label className="field-label">Starting Room</label>
-            <div className="room-chips">
-              {PRESET_ROOMS.map((r) => (
-                <button
-                  type="button"
-                  key={r}
-                  className={`room-chip ${!useCustom && room === r ? 'active' : ''}`}
-                  onClick={() => { setRoom(r); setUseCustom(false); setError(''); }}
-                >
-                  #{r}
+              <div className="field-group">
+                <label className="field-label">Starting Room</label>
+                <div className="room-chips">
+                  {PRESET_ROOMS.map((r) => (
+                    <button
+                      type="button"
+                      key={r}
+                      className={`room-chip ${!useCustom && room === r ? 'active' : ''}`}
+                      onClick={() => { setRoom(r); setUseCustom(false); }}
+                    >
+                      #{r}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className={`room-chip custom-chip ${useCustom ? 'active' : ''}`}
+                    onClick={() => setUseCustom(true)}
+                  >
+                    + custom
+                  </button>
+                </div>
+                {useCustom && (
+                  <input
+                    className="field-input mt-8"
+                    type="text"
+                    placeholder="room name..."
+                    value={customRoom}
+                    onChange={(e) => setCustomRoom(e.target.value)}
+                    onKeyDown={handleKey}
+                    maxLength={30}
+                  />
+                )}
+              </div>
+            </>
+          )}
+
+          {mode === 'register' && (
+            <>
+              <div className="field-row-2">
+                <div className="field-group">
+                  <label className="field-label">Full Name</label>
+                  <input
+                    className="field-input"
+                    type="text"
+                    placeholder="Shivam Kumar"
+                    value={fullName}
+                    onChange={(e) => { setFullName(e.target.value); setError(''); }}
+                    maxLength={50}
+                    autoFocus
+                  />
+                </div>
+                <div className="field-group">
+                  <label className="field-label">Username</label>
+                  <input
+                    className="field-input"
+                    type="text"
+                    placeholder="shivam_173"
+                    value={username}
+                    onChange={(e) => { setUsername(e.target.value); setError(''); }}
+                    maxLength={20}
+                  />
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label">Gmail Address</label>
+                <input
+                  className="field-input"
+                  type="email"
+                  placeholder="yourname@gmail.com"
+                  value={email}
+                  onChange={(e) => { setEmail(e.target.value); setError(''); }}
+                />
+              </div>
+
+              <div className="field-row-2">
+                <div className="field-group">
+                  <label className="field-label">Date of Birth</label>
+                  <input
+                    className="field-input"
+                    type="date"
+                    value={dob}
+                    onChange={(e) => { setDob(e.target.value); setError(''); }}
+                  />
+                </div>
+                <div className="field-group">
+                  <label className="field-label">Gender</label>
+                  <select
+                    className="field-input"
+                    value={gender}
+                    onChange={(e) => setGender(e.target.value)}
+                  >
+                    {GENDERS.map((g) => (
+                      <option key={g} value={g} style={{ background: '#111318', color: '#e8eaf0' }}>
+                        {g}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="field-row-2">
+                <div className="field-group">
+                  <label className="field-label">Password</label>
+                  <input
+                    className="field-input"
+                    type={showPass ? 'text' : 'password'}
+                    placeholder="Min 6 chars"
+                    value={password}
+                    onChange={(e) => { setPassword(e.target.value); setError(''); }}
+                  />
+                </div>
+                <div className="field-group">
+                  <label className="field-label">Re-enter Password</label>
+                  <input
+                    className="field-input"
+                    type={showPass ? 'text' : 'password'}
+                    placeholder="Confirm"
+                    value={confirmPassword}
+                    onChange={(e) => { setConfirmPassword(e.target.value); setError(''); }}
+                    onKeyDown={handleKey}
+                  />
+                </div>
+              </div>
+
+              <label className="chk-inline">
+                <input type="checkbox" checked={showPass} onChange={(e) => setShowPass(e.target.checked)} />
+                <span>Show passwords</span>
+              </label>
+            </>
+          )}
+
+          {mode === 'verify' && (
+            <>
+              <div className="field-group">
+                <label className="field-label">Gmail Address</label>
+                <input
+                  className="field-input"
+                  type="email"
+                  placeholder="yourname@gmail.com"
+                  value={pendingEmail}
+                  onChange={(e) => setPendingEmail(e.target.value)}
+                />
+              </div>
+              <div className="field-group">
+                <label className="field-label">6-Digit OTP Code</label>
+                <input
+                  className="field-input otp-input"
+                  type="text"
+                  maxLength={6}
+                  placeholder="••••••"
+                  value={otp}
+                  onChange={(e) => { setOtp(e.target.value.replace(/\D/g, '')); setError(''); }}
+                  onKeyDown={handleKey}
+                  autoFocus
+                />
+              </div>
+              <div className="label-row">
+                <button type="button" className="link-mini-btn" onClick={handleResendOtp} disabled={loading}>
+                  Resend OTP
                 </button>
-              ))}
-              <button
-                type="button"
-                className={`room-chip custom-chip ${useCustom ? 'active' : ''}`}
-                onClick={() => { setUseCustom(true); setError(''); }}
-              >
-                + custom
-              </button>
-            </div>
-            {useCustom && (
-              <input
-                className="field-input mt-8"
-                type="text"
-                placeholder="room name..."
-                value={customRoom}
-                onChange={(e) => { setCustomRoom(e.target.value); setError(''); }}
-                onKeyDown={handleKey}
-                maxLength={30}
-              />
-            )}
-          </div>
+                <button type="button" className="link-mini-btn" onClick={() => { setMode('login'); setError(''); setInfo(''); }}>
+                  ← Back to Sign In
+                </button>
+              </div>
+            </>
+          )}
 
+          {mode === 'forgot' && (
+            <>
+              <div className="field-group">
+                <label className="field-label">Registered Gmail Address</label>
+                <input
+                  className="field-input"
+                  type="email"
+                  placeholder="yourname@gmail.com"
+                  value={pendingEmail}
+                  onChange={(e) => { setPendingEmail(e.target.value); setError(''); }}
+                  onKeyDown={handleKey}
+                  autoFocus
+                />
+              </div>
+              <button type="button" className="link-mini-btn" onClick={() => { setMode('login'); setError(''); setInfo(''); }}>
+                ← Back to Sign In
+              </button>
+            </>
+          )}
+
+          {mode === 'reset' && (
+            <>
+              <div className="field-group">
+                <label className="field-label">6-Digit Reset OTP</label>
+                <input
+                  className="field-input otp-input"
+                  type="text"
+                  maxLength={6}
+                  placeholder="••••••"
+                  value={otp}
+                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+                  autoFocus
+                />
+              </div>
+              <div className="field-row-2">
+                <div className="field-group">
+                  <label className="field-label">New Password</label>
+                  <input
+                    className="field-input"
+                    type="password"
+                    placeholder="Min 6 chars"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                  />
+                </div>
+                <div className="field-group">
+                  <label className="field-label">Re-enter Password</label>
+                  <input
+                    className="field-input"
+                    type="password"
+                    placeholder="Confirm"
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    onKeyDown={handleKey}
+                  />
+                </div>
+              </div>
+              <button type="button" className="link-mini-btn" onClick={() => { setMode('login'); setError(''); setInfo(''); }}>
+                ← Back to Sign In
+              </button>
+            </>
+          )}
+
+          {info && <p className="field-info">{info}</p>}
           {error && <p className="field-error">{error}</p>}
 
           <button
             type="button"
-            className={`join-btn ${loading ? 'loading' : ''} ${!username.trim() || !password ? 'disabled' : ''}`}
-            onClick={handleSubmit}
+            className={`join-btn ${loading ? 'loading' : ''}`}
+            onClick={() => {
+              if (mode === 'login') handleLogin();
+              else if (mode === 'register') handleRegister();
+              else if (mode === 'verify') handleVerifyOtp();
+              else if (mode === 'forgot') handleForgotSend();
+              else if (mode === 'reset') handleResetPassword();
+            }}
             disabled={loading}
           >
             {loading ? (
               <span className="btn-loader" />
             ) : (
-              <>
-                <span>{mode === 'login' ? 'Sign In & Enter' : 'Register & Enter'}</span>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                  <line x1="5" y1="12" x2="19" y2="12" />
-                  <polyline points="12 5 19 12 12 19" />
-                </svg>
-              </>
+              <span>
+                {mode === 'login' && 'Sign In & Enter →'}
+                {mode === 'register' && 'Create Account & Send OTP →'}
+                {mode === 'verify' && 'Verify Gmail & Sign In →'}
+                {mode === 'forgot' && 'Send Reset OTP →'}
+                {mode === 'reset' && 'Reset Password →'}
+              </span>
             )}
           </button>
         </div>
 
         <p className="login-note">
-          🔒 Private chats &amp; DMs are <strong>End-to-End Encrypted</strong> (ECDH + AES-GCM)
+          🔒 Verified Gmail Login · <strong>E2EE Private Chats</strong> · Friends-Only Calls
         </p>
       </div>
     </div>

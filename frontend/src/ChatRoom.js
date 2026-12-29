@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import socket from './socket';
 import { apiFetch } from './api';
 import { deriveSharedKey, deriveRoomKey, encryptText, decryptText } from './crypto';
+import PostsPanel from './PostsPanel';
 import './Chat.css';
 
 // ─────────────────────────────────────────────
@@ -45,8 +46,18 @@ function applyClientFilter(text, blockedWords, enabled) {
 // ─────────────────────────────────────────────
 // Avatar
 // ─────────────────────────────────────────────
-function Avatar({ name = '?', size = 36 }) {
+function Avatar({ name = '?', size = 36, src = null }) {
   const c = getColor(name);
+  if (src) {
+    return (
+      <img
+        src={src}
+        alt={name}
+        className="avatar"
+        style={{ width: size, height: size, border: `2px solid ${c}`, objectFit: 'cover' }}
+      />
+    );
+  }
   return (
     <div className="avatar" style={{ width:size, height:size, background:c+'22', border:`2px solid ${c}`, color:c, fontSize:size*0.38 }}>
       {(name[0] || '?').toUpperCase()}
@@ -267,6 +278,7 @@ function useWebRTC(room) {
         }
       }),
       socket.on('CALL_REJECT', () => { alert('Call was declined.'); cleanup(); }),
+      socket.on('CALL_ERROR', (d) => { alert(d.message || 'Calls are only allowed between friends.'); cleanup(); }),
       socket.on('CALL_END', () => cleanup()),
     ];
     return () => offs.forEach(o => o());
@@ -502,11 +514,28 @@ export default function ChatRoom({
   const [newRoomName, setNewRoomName] = useState('');
   const [newRoomPrivate, setNewRoomPrivate] = useState(false);
 
-  // User Panel modal
+  // User Panel & Profile Viewing
   const [showUserPanel, setShowUserPanel] = useState(false);
+  const [userPanelTab, setUserPanelTab] = useState('profile'); // 'profile' | 'password'
+  const [profileName, setProfileName] = useState(currentUser.name || currentUser.username);
   const [profileBio, setProfileBio] = useState(currentUser.bio || '');
   const [profileStatus, setProfileStatus] = useState(currentUser.statusText || 'Available');
+  const [profileGender, setProfileGender] = useState(currentUser.gender || 'Prefer not to say');
+  const [profileDob, setProfileDob] = useState(currentUser.dob || '');
+  const [profileAvatar, setProfileAvatar] = useState(currentUser.avatarUrl || null);
   const [savingProfile, setSavingProfile] = useState(false);
+
+  // Change Password fields
+  const [curPass, setCurPass] = useState('');
+  const [newPass, setNewPass] = useState('');
+  const [confirmNewPass, setConfirmNewPass] = useState('');
+  const [passMsg, setPassMsg] = useState('');
+  const [passErr, setPassErr] = useState('');
+  const [savingPass, setSavingPass] = useState(false);
+
+  // View Other User Profile Modal
+  const [viewProfileData, setViewProfileData] = useState(null); // { profile, posts }
+  const avatarInputRef = useRef(null);
 
   const bottomRef = useRef(null);
   const typingTimeout = useRef(null);
@@ -903,17 +932,79 @@ export default function ChatRoom({
     }
   };
 
+  const openUserProfile = async (targetUsername) => {
+    if (!targetUsername) return;
+    if (targetUsername === username) {
+      setUserPanelTab('profile');
+      setShowUserPanel(true);
+      return;
+    }
+    try {
+      const data = await apiFetch(`/api/users/${encodeURIComponent(targetUsername)}/profile`, { token });
+      setViewProfileData(data);
+    } catch (err) {
+      alert(err.message || 'Could not load profile');
+    }
+  };
+
+  const handleAvatarChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 1_800_000) {
+      alert('Avatar image must be under 1.8 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => setProfileAvatar(reader.result);
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    setPassErr('');
+    setPassMsg('');
+    if (!curPass || !newPass) return setPassErr('Fill in both current and new password.');
+    if (newPass.length < 6) return setPassErr('New password must be at least 6 characters.');
+    if (newPass !== confirmNewPass) return setPassErr('New passwords do not match.');
+    setSavingPass(true);
+    try {
+      const res = await apiFetch('/api/auth/change-password', {
+        method: 'POST',
+        token,
+        body: { currentPassword: curPass, newPassword: newPass, confirmPassword: confirmNewPass },
+      });
+      setCurPass('');
+      setNewPass('');
+      setConfirmNewPass('');
+      setPassMsg(res.message || 'Password updated!');
+      showToast(res.emailAlertSent ? '📧 Password changed & Gmail alert sent!' : 'Password changed!');
+    } catch (err) {
+      setPassErr(err.message || 'Failed to change password.');
+    } finally {
+      setSavingPass(false);
+    }
+  };
+
   const otherRoomUsers = roomUsers.filter((u) => u !== username);
-  const handleVoiceCall = () => {
-    if (activeChat.type === 'dm') return startCall(activeChat.peer, 'audio');
-    if (!otherRoomUsers.length) return alert('No one else in the room!');
-    startCall(otherRoomUsers[0], 'audio');
+  const friendNamesSet = useMemo(() => new Set(friends.map((f) => f.username)), [friends]);
+  const roomFriends = otherRoomUsers.filter((u) => friendNamesSet.has(u));
+
+  const callFriendOnly = (callType) => {
+    if (activeChat.type === 'dm') {
+      if (!friendNamesSet.has(activeChat.peer)) {
+        return showToast('📞 Audio/Video call sirf friends ke saath allowed hai! Pehle friend banayein.');
+      }
+      return startCall(activeChat.peer, callType);
+    }
+    if (!roomFriends.length) {
+      return showToast('📞 Audio/Video call sirf friends ke saath allowed hai! Room me abhi koi friend nahi hai.');
+    }
+    startCall(roomFriends[0], callType);
   };
-  const handleVideoCall = () => {
-    if (activeChat.type === 'dm') return startCall(activeChat.peer, 'video');
-    if (!otherRoomUsers.length) return alert('No one else in the room!');
-    startCall(otherRoomUsers[0], 'video');
-  };
+
+  const handleVoiceCall = () => callFriendOnly('audio');
+  const handleVideoCall = () => callFriendOnly('video');
 
   const rawMessages = activeChat.type === 'dm' ? (dmMessages[activeChat.peer] || []) : roomMessages;
 
@@ -963,14 +1054,14 @@ export default function ChatRoom({
       {/* Add Friend Modal */}
       {showAddFriend && (
         <div className="modal-backdrop" onClick={() => setShowAddFriend(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card modal-wide" onClick={(e) => e.stopPropagation()}>
             <div className="modal-hdr">
-              <h3>👥 Add Friend</h3>
+              <h3>👥 Find Users &amp; Add Friend</h3>
               <button className="modal-close" onClick={() => setShowAddFriend(false)}>✕</button>
             </div>
             <input
               className="modal-input"
-              placeholder="Search users by username..."
+              placeholder="Search by full name, username, or Gmail..."
               value={userSearchQ}
               onChange={(e) => setUserSearchQ(e.target.value)}
               autoFocus
@@ -978,15 +1069,22 @@ export default function ChatRoom({
             <div className="modal-list">
               {userSearchResults.map((u) => (
                 <div key={u.username} className="modal-user-row">
-                  <Avatar name={u.username} size={32} />
-                  <div className="modal-user-info">
-                    <span className="modal-uname">{u.username}</span>
+                  <div style={{ cursor: 'pointer' }} onClick={() => { setShowAddFriend(false); openUserProfile(u.username); }}>
+                    <Avatar name={u.username} size={34} src={u.avatarUrl} />
+                  </div>
+                  <div className="modal-user-info" style={{ cursor: 'pointer' }} onClick={() => { setShowAddFriend(false); openUserProfile(u.username); }}>
+                    <span className="modal-uname">{u.name || u.username} <span className="muted-txt">@{u.username}</span></span>
                     <span className={`modal-status ${u.online ? 'on' : ''}`}>
-                      {u.online ? '● Online' : '○ Offline'}
+                      {u.online ? '● Online' : '○ Offline'}{u.bio ? ` · ${u.bio.slice(0, 32)}` : ''}
                     </span>
                   </div>
                   {u.isFriend ? (
-                    <span className="badge-friend">✓ Friend</span>
+                    <button
+                      className="btn-sm green"
+                      onClick={() => { setShowAddFriend(false); openDmWithFriend(u); }}
+                    >
+                      Chat
+                    </button>
                   ) : u.requestedMe ? (
                     <button className="btn-sm green" onClick={() => socket.send({ type: 'FRIEND_ACCEPT', target: u.username })}>
                       Accept
@@ -1000,7 +1098,7 @@ export default function ChatRoom({
                   )}
                 </div>
               ))}
-              {userSearchResults.length === 0 && <p className="modal-empty">No users found.</p>}
+              {userSearchResults.length === 0 && <p className="modal-empty">No verified users found.</p>}
             </div>
           </div>
         </div>
@@ -1032,72 +1130,210 @@ export default function ChatRoom({
         </div>
       )}
 
-      {/* User Panel Modal */}
+      {/* Other User Profile Viewer Modal */}
+      {viewProfileData?.profile && (
+        <div className="modal-backdrop" onClick={() => setViewProfileData(null)}>
+          <div className="modal-card modal-wide" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-hdr">
+              <h3>👤 @{viewProfileData.profile.username}</h3>
+              <button className="modal-close" onClick={() => setViewProfileData(null)}>✕</button>
+            </div>
+            <div className="user-panel-top">
+              <Avatar name={viewProfileData.profile.username} size={56} src={viewProfileData.profile.avatarUrl} />
+              <div style={{ flex: 1 }}>
+                <div className="modal-uname">{viewProfileData.profile.name || viewProfileData.profile.username}</div>
+                <div className={`modal-status ${viewProfileData.profile.online ? 'on' : ''}`}>
+                  {viewProfileData.profile.online ? '● Online' : '○ Offline'} · {viewProfileData.profile.statusText || 'Available'}
+                </div>
+                <div className="profile-meta-chips">
+                  {viewProfileData.profile.gender && <span className="p-chip">{viewProfileData.profile.gender}</span>}
+                  <span className="p-chip">👥 {viewProfileData.profile.friendCount || 0} friends</span>
+                  <span className="p-chip">✓ Verified</span>
+                </div>
+              </div>
+            </div>
+            {viewProfileData.profile.bio && <p className="profile-bio-text">{viewProfileData.profile.bio}</p>}
+            <div className="profile-action-row">
+              {viewProfileData.profile.isFriend ? (
+                <>
+                  <button
+                    className="btn-sm cyan"
+                    onClick={() => {
+                      const peer = viewProfileData.profile.username;
+                      setViewProfileData(null);
+                      openDmWithFriend({ username: peer, publicKey: viewProfileData.profile.publicKey });
+                    }}
+                  >
+                    🔒 E2EE Chat
+                  </button>
+                  <button className="btn-sm green" onClick={() => { startCall(viewProfileData.profile.username, 'audio'); setViewProfileData(null); }}>
+                    📞 Audio Call
+                  </button>
+                  <button className="btn-sm cyan" onClick={() => { startCall(viewProfileData.profile.username, 'video'); setViewProfileData(null); }}>
+                    📹 Video Call
+                  </button>
+                </>
+              ) : viewProfileData.profile.requestedMe ? (
+                <button className="btn-sm green" onClick={() => { socket.send({ type: 'FRIEND_ACCEPT', target: viewProfileData.profile.username }); setViewProfileData(null); }}>
+                  ✓ Accept Friend Request
+                </button>
+              ) : viewProfileData.profile.requestedByMe ? (
+                <span className="badge-pending">Friend Request Pending</span>
+              ) : (
+                <button className="btn-sm cyan" onClick={() => { socket.send({ type: 'FRIEND_REQUEST', target: viewProfileData.profile.username }); showToast(`Request sent to ${viewProfileData.profile.username}`); }}>
+                  + Add Friend (unlocks calls)
+                </button>
+              )}
+            </div>
+
+            <div className="profile-posts-sec">
+              <div className="sidebar-title">
+                ⭐ Posts &amp; Highlights ({(viewProfileData.posts || []).length})
+              </div>
+              {(viewProfileData.posts || []).length === 0 ? (
+                <p className="modal-empty">No posts yet.</p>
+              ) : (
+                <div className="profile-mini-posts">
+                  {viewProfileData.posts.map((p) => (
+                    <div key={p.id} className={`profile-mini-post ${p.highlighted ? 'highlighted' : ''}`}>
+                      {p.highlighted && <span className="hl-badge" style={{ marginBottom: 4, display: 'inline-block' }}>⭐ Highlighted</span>}
+                      {p.text && <p style={{ fontSize: 13 }}>{p.text}</p>}
+                      {p.image && <img src={p.image} alt="post" className="post-image" style={{ maxHeight: 160, marginTop: 6 }} />}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* User Panel Modal (Profile + Bio + Avatar + Change Password) */}
       {showUserPanel && (
         <div className="modal-backdrop" onClick={() => setShowUserPanel(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card modal-wide" onClick={(e) => e.stopPropagation()}>
             <div className="modal-hdr">
               <h3>👤 User Panel</h3>
               <button className="modal-close" onClick={() => setShowUserPanel(false)}>✕</button>
             </div>
-            <div className="user-panel-top">
-              <Avatar name={username} size={48} />
-              <div>
-                <div className="modal-uname">{username}</div>
-                <div className="modal-status on">
-                  {currentUser.role === 'admin' ? '🛡️ Administrator' : '● Active Member'} · {friends.length} Friends
+
+            <div className="sidebar-tabs" style={{ padding: '0 0 12px', borderBottom: '1px solid var(--border)', marginBottom: 12 }}>
+              <button className={`s-tab ${userPanelTab === 'profile' ? 'active' : ''}`} onClick={() => setUserPanelTab('profile')}>
+                Profile &amp; Bio
+              </button>
+              <button className={`s-tab ${userPanelTab === 'password' ? 'active' : ''}`} onClick={() => { setUserPanelTab('password'); setPassErr(''); setPassMsg(''); }}>
+                🔒 Change Password
+              </button>
+            </div>
+
+            {userPanelTab === 'profile' ? (
+              <>
+                <div className="user-panel-top">
+                  <div style={{ position: 'relative', cursor: 'pointer' }} onClick={() => avatarInputRef.current?.click()} title="Click to change avatar">
+                    <Avatar name={username} size={54} src={profileAvatar} />
+                    <input ref={avatarInputRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={handleAvatarChange} />
+                  </div>
+                  <div>
+                    <div className="modal-uname">{profileName || username} <span className="muted-txt">@{username}</span></div>
+                    <div className="modal-status on">
+                      {currentUser.emailVerified !== false ? '✓ Gmail Verified' : 'Unverified'} · {friends.length} Friends
+                    </div>
+                    <div style={{ fontSize: 11, color: '#7c8299', marginTop: 2 }}>{currentUser.email || ''}</div>
+                  </div>
                 </div>
-              </div>
-            </div>
-            <div className="e2ee-key-box">
-              <span>🔒 E2EE Identity Key:</span>
-              <code>{keyBundle?.publicKeyJwk?.x ? `${keyBundle.publicKeyJwk.x.slice(0, 18)}...` : 'Active'}</code>
-            </div>
-            <form
-              className="modal-form"
-              onSubmit={async (e) => {
-                e.preventDefault();
-                setSavingProfile(true);
-                try {
-                  await apiFetch('/api/auth/profile', {
-                    method: 'PUT',
-                    token,
-                    body: { bio: profileBio, statusText: profileStatus },
-                  });
-                  showToast('Profile updated!');
-                  setShowUserPanel(false);
-                } catch (err) {
-                  alert(err.message);
-                } finally {
-                  setSavingProfile(false);
-                }
-              }}
-            >
-              <label className="field-label">Status</label>
-              <input
-                className="modal-input"
-                style={{ marginBottom: 0 }}
-                value={profileStatus}
-                onChange={(e) => setProfileStatus(e.target.value)}
-                placeholder="Available, Busy, Gaming..."
-                maxLength={40}
-              />
-              <label className="field-label">Bio</label>
-              <input
-                className="modal-input"
-                style={{ marginBottom: 0 }}
-                value={profileBio}
-                onChange={(e) => setProfileBio(e.target.value)}
-                placeholder="Write something about yourself..."
-                maxLength={160}
-              />
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button type="submit" className="btn-primary-full" style={{ flex: 1 }} disabled={savingProfile}>
-                  {savingProfile ? 'Saving...' : 'Save Profile'}
+                <div className="e2ee-key-box">
+                  <span>🔒 E2EE Identity Key:</span>
+                  <code>{keyBundle?.publicKeyJwk?.x ? `${keyBundle.publicKeyJwk.x.slice(0, 18)}...` : 'Active'}</code>
+                </div>
+                <form
+                  className="modal-form"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setSavingProfile(true);
+                    try {
+                      await apiFetch('/api/auth/profile', {
+                        method: 'PUT',
+                        token,
+                        body: {
+                          name: profileName,
+                          bio: profileBio,
+                          statusText: profileStatus,
+                          gender: profileGender,
+                          dob: profileDob,
+                          avatarUrl: profileAvatar,
+                        },
+                      });
+                      showToast('✅ Profile saved to database!');
+                      setShowUserPanel(false);
+                    } catch (err) {
+                      alert(err.message);
+                    } finally {
+                      setSavingProfile(false);
+                    }
+                  }}
+                >
+                  <div className="field-row-2">
+                    <div>
+                      <label className="field-label">Full Name</label>
+                      <input className="modal-input" style={{ marginBottom: 0, marginTop: 4 }} value={profileName} onChange={(e) => setProfileName(e.target.value)} maxLength={50} />
+                    </div>
+                    <div>
+                      <label className="field-label">Status</label>
+                      <input className="modal-input" style={{ marginBottom: 0, marginTop: 4 }} value={profileStatus} onChange={(e) => setProfileStatus(e.target.value)} maxLength={40} />
+                    </div>
+                  </div>
+                  <div className="field-row-2">
+                    <div>
+                      <label className="field-label">Date of Birth</label>
+                      <input type="date" className="modal-input" style={{ marginBottom: 0, marginTop: 4 }} value={profileDob} onChange={(e) => setProfileDob(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="field-label">Gender</label>
+                      <select className="modal-input" style={{ marginBottom: 0, marginTop: 4 }} value={profileGender} onChange={(e) => setProfileGender(e.target.value)}>
+                        {['Male', 'Female', 'Other', 'Prefer not to say'].map((g) => (
+                          <option key={g} value={g} style={{ background: '#111318', color: '#e8eaf0' }}>{g}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="field-label">Bio</label>
+                    <textarea
+                      className="modal-input"
+                      style={{ marginBottom: 0, marginTop: 4, resize: 'vertical' }}
+                      rows={2}
+                      value={profileBio}
+                      onChange={(e) => setProfileBio(e.target.value)}
+                      placeholder="Write your bio..."
+                      maxLength={300}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button type="submit" className="btn-primary-full" style={{ flex: 1 }} disabled={savingProfile}>
+                      {savingProfile ? 'Saving...' : 'Save Profile'}
+                    </button>
+                    <button type="button" className="leave-btn" onClick={onLogout}>Logout</button>
+                  </div>
+                </form>
+              </>
+            ) : (
+              <form className="modal-form" onSubmit={handleChangePassword}>
+                <p style={{ fontSize: 12, color: '#7c8299' }}>
+                  Password change karne par aapke registered Gmail (<strong>{currentUser.email || 'admin'}</strong>) par security alert email bheja jayega.
+                </p>
+                <label className="field-label">Current Password</label>
+                <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={curPass} onChange={(e) => setCurPass(e.target.value)} placeholder="Current password" />
+                <label className="field-label">New Password</label>
+                <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="Min 6 characters" />
+                <label className="field-label">Re-enter New Password</label>
+                <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={confirmNewPass} onChange={(e) => setConfirmNewPass(e.target.value)} placeholder="Confirm new password" />
+                {passErr && <p className="field-error">{passErr}</p>}
+                {passMsg && <p className="field-info">{passMsg}</p>}
+                <button type="submit" className="btn-primary-full" disabled={savingPass}>
+                  {savingPass ? 'Updating...' : 'Update Password & Send Alert'}
                 </button>
-                <button type="button" className="leave-btn" onClick={onLogout}>Logout</button>
-              </div>
-            </form>
+              </form>
+            )}
           </div>
         </div>
       )}
@@ -1111,10 +1347,17 @@ export default function ChatRoom({
             </svg>
           </button>
           <div className="room-info">
-            {activeChat.type === 'dm' ? (
+            {activeChat.type === 'posts' ? (
+              <>
+                <span className="e2ee-pill">⭐ Feed</span>
+                <span className="room-name">Posts &amp; Highlights</span>
+              </>
+            ) : activeChat.type === 'dm' ? (
               <>
                 <span className="e2ee-pill">🔒 E2EE Private</span>
-                <span className="room-name">@{activeChat.peer}</span>
+                <span className="room-name" style={{ cursor: 'pointer' }} onClick={() => openUserProfile(activeChat.peer)}>
+                  @{activeChat.peer}
+                </span>
               </>
             ) : (
               <>
@@ -1128,22 +1371,46 @@ export default function ChatRoom({
 
         <div className="chat-header-right">
           <button
-            className={`hdr-filter-btn ${showFilterBar ? 'active' : ''}`}
-            onClick={() => setShowFilterBar((v) => !v)}
-            title="Search & Filter Messages"
+            className={`hdr-filter-btn ${activeChat.type === 'posts' ? 'active' : ''}`}
+            onClick={() => setActiveChat((prev) => (prev.type === 'posts' ? { type: 'room', name: room } : { type: 'posts' }))}
+            title="Posts & Highlights"
           >
-            🔍 Filter
+            ⭐ Posts
           </button>
+          <button
+            className="hdr-filter-btn"
+            onClick={() => setShowAddFriend(true)}
+            title="Search & Find Users"
+          >
+            👥 Find
+          </button>
+          {activeChat.type !== 'posts' && (
+            <button
+              className={`hdr-filter-btn ${showFilterBar ? 'active' : ''}`}
+              onClick={() => setShowFilterBar((v) => !v)}
+              title="Search & Filter Messages"
+            >
+              🔍 Filter
+            </button>
+          )}
           {activeChat.type === 'room' && (
             <span className="online-badge"><span className="online-dot" />{roomUsers.length}</span>
           )}
-          <button className="hdr-call-btn voice" onClick={handleVoiceCall} title="Voice call">
+          <button
+            className="hdr-call-btn voice"
+            onClick={handleVoiceCall}
+            title="Friends-only Voice call"
+          >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2A19.79 19.79 0 0 1 1 5.18 2 2 0 0 1 3 3h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L7.91 10.96a16 16 0 0 0 6.29 6.29l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
           </button>
-          <button className="hdr-call-btn video" onClick={handleVideoCall} title="Video call">
+          <button
+            className="hdr-call-btn video"
+            onClick={handleVideoCall}
+            title="Friends-only Video call"
+          >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
           </button>
-          <button className="hdr-filter-btn" onClick={() => setShowUserPanel(true)} title="User Panel & Profile">
+          <button className="hdr-filter-btn" onClick={() => { setUserPanelTab('profile'); setShowUserPanel(true); }} title="User Panel & Profile">
             👤 Profile
           </button>
           {currentUser.role === 'admin' && (
@@ -1241,7 +1508,12 @@ export default function ChatRoom({
                   return (
                     <div key={u} className="user-item">
                       <Avatar name={u} size={26} />
-                      <span className="user-name" style={{ color: getColor(u) }}>
+                      <span
+                        className="user-name"
+                        style={{ color: getColor(u), cursor: 'pointer' }}
+                        onClick={() => openUserProfile(u)}
+                        title="View profile"
+                      >
                         {u}{u === username && <span className="you-badge"> you</span>}
                       </span>
                       {u !== username && !isFriend && !isPending && (
@@ -1287,7 +1559,7 @@ export default function ChatRoom({
                   <div className="sidebar-title">Requests ({incomingReqs.length})</div>
                   {incomingReqs.map((reqUser) => (
                     <div key={reqUser} className="req-item">
-                      <span className="req-name">{reqUser}</span>
+                      <span className="req-name" style={{ cursor: 'pointer' }} onClick={() => openUserProfile(reqUser)}>{reqUser}</span>
                       <div className="req-actions">
                         <button className="req-btn acc" onClick={() => socket.send({ type: 'FRIEND_ACCEPT', target: reqUser })}>✓</button>
                         <button className="req-btn rej" onClick={() => socket.send({ type: 'FRIEND_REJECT', target: reqUser })}>✕</button>
@@ -1303,9 +1575,9 @@ export default function ChatRoom({
                   className={`friend-nav-item ${activeChat.type === 'dm' && activeChat.peer === f.username ? 'active' : ''}`}
                   onClick={() => openDmWithFriend(f)}
                 >
-                  <Avatar name={f.username} size={28} />
+                  <Avatar name={f.username} size={28} src={f.avatarUrl} />
                   <div className="friend-meta">
-                    <span className="friend-uname">{f.username}</span>
+                    <span className="friend-uname">{f.name || f.username}</span>
                     <span className="friend-sub">{f.online ? '● Online · 🔒 E2EE' : '○ Offline · 🔒 E2EE'}</span>
                   </div>
                   {unreadDms[f.username] > 0 && <span className="unread-pill">{unreadDms[f.username]}</span>}
@@ -1318,6 +1590,14 @@ export default function ChatRoom({
           )}
         </aside>
 
+        {activeChat.type === 'posts' ? (
+          <PostsPanel
+            token={token}
+            currentUser={currentUser}
+            onOpenProfile={openUserProfile}
+            showToast={showToast}
+          />
+        ) : (
         <main className="chat-messages">
           {isPrivateRoom && !activeRoomKey && (
             <form className="private-room-lock-bar" onSubmit={unlockPrivateRoom}>
@@ -1362,9 +1642,11 @@ export default function ChatRoom({
             <div ref={bottomRef} />
           </div>
         </main>
+        )}
       </div>
 
-      {/* Footer */}
+      {/* Footer (hidden on Posts feed) */}
+      {activeChat.type !== 'posts' && (
       <footer className="chat-footer">
         {showEmoji && (
           <div ref={emojiRef} className="emoji-picker-wrap">
@@ -1417,6 +1699,7 @@ export default function ChatRoom({
           </button>
         </div>
       </footer>
+      )}
     </div>
   );
 }

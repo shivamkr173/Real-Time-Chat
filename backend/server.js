@@ -6,6 +6,7 @@ const cors = require('cors');
 const WebSocket = require('ws');
 const store = require('./store');
 const db = require('./db');
+const mailer = require('./mailer');
 
 const app = express();
 app.use(cors());
@@ -18,6 +19,14 @@ const wss = new WebSocket.Server({ server });
 const rooms = new Map();       // Map<roomName, Set<{ ws, username }>>
 const clients = new Map();     // Map<ws, { username, role, room }>
 const userSockets = new Map(); // Map<username, Set<ws>>
+
+const OTP_TTL_MS = 15 * 60 * 1000;
+const ALLOWED_GENDERS = ['Male', 'Female', 'Other', 'Prefer not to say'];
+
+function isValidGmail(email) {
+  const clean = (email || '').trim().toLowerCase();
+  return /^[a-z0-9._%+-]+@gmail\.com$/.test(clean);
+}
 
 function isUserOnline(username) {
   const set = userSockets.get(username);
@@ -112,20 +121,27 @@ async function notifyFriendsPresence(username, online) {
   }
 }
 
-async function syncUserFriendState(username) {
-  const user = await db.findUser(username);
-  if (!user) return;
+async function buildFriendsDetailed(user) {
   const allUsers = await db.listUsers();
   const userMap = new Map(allUsers.map((u) => [u.username, u]));
-  const friendsDetailed = (user.friends || []).map((fname) => {
+  return (user.friends || []).map((fname) => {
     const f = userMap.get(fname);
     return {
       username: fname,
+      name: f?.name || fname,
+      avatarUrl: f?.avatarUrl || null,
       online: isUserOnline(fname),
       publicKey: f?.publicKey || null,
       statusText: f?.statusText || 'Available',
+      bio: f?.bio || '',
     };
   });
+}
+
+async function syncUserFriendState(username) {
+  const user = await db.findUser(username);
+  if (!user) return;
+  const friendsDetailed = await buildFriendsDetailed(user);
   sendToUsername(username, {
     type: 'FRIENDS_SYNC',
     friends: friendsDetailed,
@@ -181,21 +197,8 @@ async function detachSocketUser(ws) {
   }
 }
 
-function sanitize(user) {
-  if (!user) return null;
-  return {
-    username: user.username,
-    role: user.role,
-    banned: user.banned,
-    bio: user.bio || '',
-    statusText: user.statusText || 'Available',
-    publicKey: user.publicKey || null,
-    friends: user.friends || [],
-    incomingRequests: user.incomingRequests || [],
-    outgoingRequests: user.outgoingRequests || [],
-    createdAt: user.createdAt,
-    lastSeen: user.lastSeen,
-  };
+function sanitize(user, opts) {
+  return store.sanitizeUser(user, opts);
 }
 
 // ─────────────────────────────────────────────
@@ -214,6 +217,9 @@ async function requireAuth(req, res, next) {
   }
   if (user.banned) {
     return res.status(403).json({ error: 'Your account has been banned by an administrator.' });
+  }
+  if (user.emailVerified === false && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Please verify your Gmail address before accessing KRCC Chat.' });
   }
   req.user = user;
   next();
@@ -236,6 +242,7 @@ app.get('/health', (req, res) => {
     ok: true,
     service: 'KRCC Chat Server',
     database: db.isMongoConnected() ? 'MongoDB Atlas' : 'Local JSON Fallback',
+    emailConfigured: mailer.isMailConfigured(),
   });
 });
 
@@ -248,36 +255,89 @@ if (fs.existsSync(FRONTEND_BUILD)) {
 }
 
 // ─────────────────────────────────────────────
-// Auth & User REST APIs
+// Auth, Gmail Verification & Password REST APIs
 // ─────────────────────────────────────────────
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const { username, password, publicKey } = req.body || {};
-    const cleanName = (username || '').trim();
-    if (!cleanName || cleanName.length < 2 || cleanName.length > 20) {
+    const {
+      name,
+      username,
+      email,
+      dob,
+      gender,
+      password,
+      confirmPassword,
+      publicKey,
+    } = req.body || {};
+
+    const cleanName = (name || '').trim();
+    const cleanUser = (username || '').trim();
+    const cleanEmail = (email || '').trim().toLowerCase();
+    const cleanDob = (dob || '').trim();
+    const cleanGender = ALLOWED_GENDERS.includes(gender) ? gender : '';
+
+    if (!cleanName || cleanName.length < 2 || cleanName.length > 50) {
+      return res.status(400).json({ error: 'Full name must be 2–50 characters.' });
+    }
+    if (!cleanUser || cleanUser.length < 2 || cleanUser.length > 20) {
       return res.status(400).json({ error: 'Username must be 2–20 characters.' });
     }
-    if (!/^[a-zA-Z0-9_.-]+$/.test(cleanName)) {
+    if (!/^[a-zA-Z0-9_.-]+$/.test(cleanUser)) {
       return res.status(400).json({ error: 'Username can only contain letters, numbers, _, ., -' });
     }
-    if (!password || password.length < 4) {
-      return res.status(400).json({ error: 'Password must be at least 4 characters.' });
+    if (!isValidGmail(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid Gmail address (e.g. yourname@gmail.com).' });
+    }
+    if (!cleanDob || !/^\d{4}-\d{2}-\d{2}$/.test(cleanDob)) {
+      return res.status(400).json({ error: 'Please select a valid Date of Birth.' });
+    }
+    const dobDate = new Date(cleanDob);
+    const now = new Date();
+    const age = (now - dobDate) / (365.25 * 24 * 60 * 60 * 1000);
+    if (Number.isNaN(dobDate.getTime()) || age < 13 || age > 120) {
+      return res.status(400).json({ error: 'You must be at least 13 years old to sign up.' });
+    }
+    if (!cleanGender) {
+      return res.status(400).json({ error: 'Please select your gender.' });
+    }
+    if (!password || password.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    }
+    if (password !== confirmPassword) {
+      return res.status(400).json({ error: 'Password and re-entered password do not match.' });
     }
 
-    const existing = await db.findUserCI(cleanName);
-    if (existing) {
+    const existingUser = await db.findUserCI(cleanUser);
+    if (existingUser) {
       return res.status(409).json({ error: 'Username is already taken.' });
+    }
+    const existingEmail = await db.findUserByEmail(cleanEmail);
+    if (existingEmail) {
+      return res.status(409).json({ error: 'This Gmail address is already registered.' });
     }
 
     const { salt, hash } = store.hashPassword(password);
-    const newUser = await db.createUser({
-      username: cleanName,
+    const otp = store.generateOtp();
+    const otpHash = store.hashOtp(otp);
+
+    await db.createUser({
+      username: cleanUser,
+      name: cleanName,
+      email: cleanEmail,
+      dob: cleanDob,
+      gender: cleanGender,
+      emailVerified: false,
+      verificationOtpHash: otpHash,
+      verificationOtpExpiry: Date.now() + OTP_TTL_MS,
+      resetOtpHash: null,
+      resetOtpExpiry: null,
       passwordHash: hash,
       salt,
       role: 'user',
       banned: false,
       bio: '',
       statusText: 'Available',
+      avatarUrl: null,
       publicKey: publicKey || null,
       friends: [],
       incomingRequests: [],
@@ -285,30 +345,161 @@ app.post('/api/auth/register', async (req, res) => {
       createdAt: Date.now(),
       lastSeen: Date.now(),
     });
-    await db.addAuditLog('USER_REGISTER', cleanName, cleanName, 'New user registered');
 
-    const token = store.signToken({ username: cleanName, role: newUser.role });
-    const [roomsList, blockedWords] = await Promise.all([db.listRooms(), db.getBlockedWords()]);
-    res.json({ token, user: sanitize(newUser), rooms: roomsList, blockedWords });
+    const mailRes = await mailer.sendVerificationOtp(cleanEmail, cleanName, otp);
+    await db.addAuditLog(
+      'USER_REGISTER',
+      cleanUser,
+      cleanUser,
+      `Registered (${cleanEmail}) — OTP ${mailRes.sent ? 'sent' : 'pending SMTP config'}`
+    );
+
+    if (!mailRes.sent) {
+      return res.status(201).json({
+        needsVerification: true,
+        email: cleanEmail,
+        username: cleanUser,
+        emailSent: false,
+        message: mailRes.configured
+          ? `Account created, but failed to send OTP email: ${mailRes.error}. Please use Resend OTP.`
+          : 'Account created! Server SMTP (SMTP_USER & SMTP_PASS) is not configured yet, so OTP email could not be delivered. Admin must configure Gmail SMTP on Render to verify users.',
+      });
+    }
+
+    return res.status(201).json({
+      needsVerification: true,
+      email: cleanEmail,
+      username: cleanUser,
+      emailSent: true,
+      message: `A 6-digit verification OTP has been sent to ${cleanEmail}. Verify it to sign in.`,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Registration failed.' });
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/verify-email', async (req, res) => {
   try {
-    const { username, password, publicKey } = req.body || {};
-    const cleanName = (username || '').trim();
-    if (!cleanName || !password) {
-      return res.status(400).json({ error: 'Username and password are required.' });
+    const { email, username, otp, publicKey } = req.body || {};
+    const identifier = (email || username || '').trim();
+    const cleanOtp = String(otp || '').trim();
+    if (!identifier || !cleanOtp) {
+      return res.status(400).json({ error: 'Email and 6-digit OTP are required.' });
     }
 
-    const user = await db.findUserCI(cleanName);
-    if (!user || !store.verifyPassword(password, user.salt, user.passwordHash)) {
-      return res.status(401).json({ error: 'Invalid username or password.' });
+    const user = await db.findUserByIdentifier(identifier);
+    if (!user) {
+      return res.status(404).json({ error: 'Account not found.' });
     }
     if (user.banned) {
       return res.status(403).json({ error: 'Account is banned by admin.' });
+    }
+    if (user.emailVerified) {
+      const token = store.signToken({ username: user.username, role: user.role });
+      const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
+        buildFriendsDetailed(user),
+        db.listRooms(),
+        db.getBlockedWords(),
+      ]);
+      return res.json({
+        token,
+        user: { ...sanitize(user), friendsDetailed },
+        rooms: roomsList,
+        blockedWords,
+      });
+    }
+
+    if (!user.verificationOtpHash || !user.verificationOtpExpiry || Date.now() > user.verificationOtpExpiry) {
+      return res.status(400).json({ error: 'OTP has expired. Please click Resend OTP.' });
+    }
+    if (!store.verifyOtpHash(cleanOtp, user.verificationOtpHash)) {
+      return res.status(400).json({ error: 'Invalid OTP code. Please check your Gmail and try again.' });
+    }
+
+    const patch = {
+      emailVerified: true,
+      verificationOtpHash: null,
+      verificationOtpExpiry: null,
+      lastSeen: Date.now(),
+    };
+    if (publicKey) patch.publicKey = publicKey;
+    const updatedUser = await db.updateUser(user.username, patch);
+    await db.addAuditLog('EMAIL_VERIFIED', user.username, user.email, 'Gmail address verified via OTP');
+
+    const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
+      buildFriendsDetailed(updatedUser),
+      db.listRooms(),
+      db.getBlockedWords(),
+    ]);
+    const token = store.signToken({ username: updatedUser.username, role: updatedUser.role });
+
+    res.json({
+      token,
+      user: { ...sanitize(updatedUser), friendsDetailed },
+      rooms: roomsList,
+      blockedWords,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Verification failed.' });
+  }
+});
+
+app.post('/api/auth/resend-otp', async (req, res) => {
+  try {
+    const identifier = ((req.body || {}).email || (req.body || {}).username || '').trim();
+    if (!identifier) {
+      return res.status(400).json({ error: 'Gmail address or username is required.' });
+    }
+    const user = await db.findUserByIdentifier(identifier);
+    if (!user) {
+      return res.status(404).json({ error: 'Account not found.' });
+    }
+    if (user.emailVerified) {
+      return res.status(400).json({ error: 'This account is already verified. You can log in directly.' });
+    }
+
+    const otp = store.generateOtp();
+    await db.updateUser(user.username, {
+      verificationOtpHash: store.hashOtp(otp),
+      verificationOtpExpiry: Date.now() + OTP_TTL_MS,
+    });
+
+    const mailRes = await mailer.sendVerificationOtp(user.email, user.name, otp);
+    if (!mailRes.sent) {
+      return res.status(500).json({
+        error: mailRes.configured
+          ? `Could not send email: ${mailRes.error}`
+          : 'Server SMTP is not configured (SMTP_USER / SMTP_PASS missing).',
+      });
+    }
+    res.json({ ok: true, message: `New verification OTP sent to ${user.email}.` });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to resend OTP.' });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { username, email, identifier, password, publicKey } = req.body || {};
+    const loginId = (identifier || email || username || '').trim();
+    if (!loginId || !password) {
+      return res.status(400).json({ error: 'Gmail/Username and password are required.' });
+    }
+
+    const user = await db.findUserByIdentifier(loginId);
+    if (!user || !store.verifyPassword(password, user.salt, user.passwordHash)) {
+      return res.status(401).json({ error: 'Invalid Gmail/username or password.' });
+    }
+    if (user.banned) {
+      return res.status(403).json({ error: 'Account is banned by admin.' });
+    }
+    if (user.emailVerified === false && user.role !== 'admin') {
+      return res.status(403).json({
+        error: 'Your Gmail address is not verified yet. Please verify your OTP first.',
+        needsVerification: true,
+        email: user.email,
+        username: user.username,
+      });
     }
 
     const patch = { lastSeen: Date.now() };
@@ -316,18 +507,11 @@ app.post('/api/auth/login', async (req, res) => {
     const updatedUser = await db.updateUser(user.username, patch);
     await db.addAuditLog('USER_LOGIN', user.username, user.username, `Logged in (${user.role})`);
 
-    const [allUsers, roomsList, blockedWords] = await Promise.all([
-      db.listUsers(),
+    const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
+      buildFriendsDetailed(updatedUser),
       db.listRooms(),
       db.getBlockedWords(),
     ]);
-    const userMap = new Map(allUsers.map((u) => [u.username, u]));
-    const friendsDetailed = (updatedUser.friends || []).map((fname) => ({
-      username: fname,
-      online: isUserOnline(fname),
-      publicKey: userMap.get(fname)?.publicKey || null,
-      statusText: userMap.get(fname)?.statusText || 'Available',
-    }));
 
     const token = store.signToken({ username: updatedUser.username, role: updatedUser.role });
     res.json({
@@ -341,19 +525,129 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
+app.post('/api/auth/forgot-password', async (req, res) => {
+  try {
+    const cleanEmail = ((req.body || {}).email || '').trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return res.status(400).json({ error: 'Please enter your registered Gmail address.' });
+    }
+    const user = await db.findUserByEmail(cleanEmail);
+    if (!user) {
+      return res.status(404).json({ error: 'No account found with that Gmail address.' });
+    }
+
+    const otp = store.generateOtp();
+    await db.updateUser(user.username, {
+      resetOtpHash: store.hashOtp(otp),
+      resetOtpExpiry: Date.now() + OTP_TTL_MS,
+    });
+
+    const mailRes = await mailer.sendPasswordResetOtp(user.email, user.name, otp);
+    if (!mailRes.sent) {
+      return res.status(500).json({
+        error: mailRes.configured
+          ? `Could not send reset email: ${mailRes.error}`
+          : 'Server SMTP is not configured (SMTP_USER / SMTP_PASS missing).',
+      });
+    }
+    await db.addAuditLog('PASSWORD_RESET_REQUEST', user.username, user.email, 'Password reset OTP sent');
+    res.json({ ok: true, message: `Password reset OTP sent to ${user.email}.` });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to request password reset.' });
+  }
+});
+
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    const { email, otp, newPassword, confirmPassword } = req.body || {};
+    const cleanEmail = (email || '').trim().toLowerCase();
+    if (!cleanEmail || !otp || !newPassword) {
+      return res.status(400).json({ error: 'Email, OTP, and new password are required.' });
+    }
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+    if (confirmPassword !== undefined && newPassword !== confirmPassword) {
+      return res.status(400).json({ error: 'Passwords do not match.' });
+    }
+
+    const user = await db.findUserByEmail(cleanEmail);
+    if (!user) {
+      return res.status(404).json({ error: 'Account not found.' });
+    }
+    if (!user.resetOtpHash || !user.resetOtpExpiry || Date.now() > user.resetOtpExpiry) {
+      return res.status(400).json({ error: 'Reset OTP has expired. Request a new one.' });
+    }
+    if (!store.verifyOtpHash(otp, user.resetOtpHash)) {
+      return res.status(400).json({ error: 'Invalid OTP code.' });
+    }
+
+    const { salt, hash } = store.hashPassword(newPassword);
+    await db.updateUser(user.username, {
+      passwordHash: hash,
+      salt,
+      resetOtpHash: null,
+      resetOtpExpiry: null,
+    });
+    await db.addAuditLog('PASSWORD_RESET', user.username, user.email, 'Password reset via Gmail OTP');
+    const mailRes = await mailer.sendPasswordChangedAlert(user.email, user.name, user.username);
+    res.json({
+      ok: true,
+      emailAlertSent: mailRes.sent,
+      message: mailRes.sent
+        ? 'Password reset successful! Confirmation sent to your Gmail.'
+        : 'Password reset successful! You can now log in.',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Password reset failed.' });
+  }
+});
+
+app.post('/api/auth/change-password', requireAuth, async (req, res) => {
+  try {
+    const { currentPassword, newPassword, confirmPassword } = req.body || {};
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Current password and new password are required.' });
+    }
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+    if (newPassword !== confirmPassword) {
+      return res.status(400).json({ error: 'New password and re-entered password do not match.' });
+    }
+
+    const user = req.user;
+    if (!store.verifyPassword(currentPassword, user.salt, user.passwordHash)) {
+      return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
+
+    const { salt, hash } = store.hashPassword(newPassword);
+    await db.updateUser(user.username, { passwordHash: hash, salt });
+    await db.addAuditLog('PASSWORD_CHANGE', user.username, user.email || user.username, 'User changed password');
+
+    let mailRes = { sent: false };
+    if (user.email && user.email.includes('@')) {
+      mailRes = await mailer.sendPasswordChangedAlert(user.email, user.name, user.username);
+    }
+
+    res.json({
+      ok: true,
+      emailAlertSent: mailRes.sent,
+      message: mailRes.sent
+        ? `Password updated! A security alert email has been sent to ${user.email}.`
+        : 'Password updated! (Configure SMTP_USER/SMTP_PASS to send Gmail alert emails.)',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Password change failed.' });
+  }
+});
+
 app.get('/api/auth/me', requireAuth, async (req, res) => {
-  const [allUsers, roomsList, blockedWords] = await Promise.all([
-    db.listUsers(),
+  const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
+    buildFriendsDetailed(req.user),
     db.listRooms(),
     db.getBlockedWords(),
   ]);
-  const userMap = new Map(allUsers.map((u) => [u.username, u]));
-  const friendsDetailed = (req.user.friends || []).map((fname) => ({
-    username: fname,
-    online: isUserOnline(fname),
-    publicKey: userMap.get(fname)?.publicKey || null,
-    statusText: userMap.get(fname)?.statusText || 'Available',
-  }));
   res.json({
     user: { ...sanitize(req.user), friendsDetailed },
     rooms: roomsList,
@@ -362,11 +656,19 @@ app.get('/api/auth/me', requireAuth, async (req, res) => {
 });
 
 app.put('/api/auth/profile', requireAuth, async (req, res) => {
-  const { bio, statusText } = req.body || {};
+  const { name, bio, statusText, gender, dob, avatarUrl } = req.body || {};
   const patch = {};
-  if (typeof bio === 'string') patch.bio = bio.slice(0, 160);
+  if (typeof name === 'string' && name.trim().length >= 2) patch.name = name.trim().slice(0, 50);
+  if (typeof bio === 'string') patch.bio = bio.slice(0, 300);
   if (typeof statusText === 'string') patch.statusText = statusText.slice(0, 40) || 'Available';
+  if (gender && ALLOWED_GENDERS.includes(gender)) patch.gender = gender;
+  if (typeof dob === 'string' && (!dob || /^\d{4}-\d{2}-\d{2}$/.test(dob))) patch.dob = dob;
+  if (avatarUrl === null || (typeof avatarUrl === 'string' && avatarUrl.length < 2_500_000)) {
+    patch.avatarUrl = avatarUrl;
+  }
+
   const updated = await db.updateUser(req.user.username, patch);
+  await db.addAuditLog('PROFILE_UPDATE', req.user.username, req.user.username, 'Updated profile details');
   res.json({ ok: true, user: sanitize(updated) });
 });
 
@@ -377,6 +679,9 @@ app.post('/api/auth/public-key', requireAuth, async (req, res) => {
   res.json({ ok: true });
 });
 
+// ─────────────────────────────────────────────
+// Rooms, User Search & Profiles
+// ─────────────────────────────────────────────
 app.get('/api/rooms', requireAuth, async (req, res) => {
   res.json({ rooms: await db.listRooms() });
 });
@@ -398,11 +703,22 @@ app.get('/api/users/search', requireAuth, async (req, res) => {
   const me = req.user;
   const allUsers = await db.listUsers();
   const results = allUsers
-    .filter((u) => u.username !== me.username && !u.banned)
-    .filter((u) => !q || u.username.toLowerCase().includes(q))
-    .slice(0, 30)
+    .filter((u) => u.username !== me.username && !u.banned && (u.emailVerified !== false || u.role === 'admin'))
+    .filter((u) => {
+      if (!q) return true;
+      return (
+        u.username.toLowerCase().includes(q) ||
+        (u.name || '').toLowerCase().includes(q) ||
+        (u.email || '').toLowerCase().includes(q)
+      );
+    })
+    .slice(0, 40)
     .map((u) => ({
       username: u.username,
+      name: u.name || u.username,
+      bio: u.bio || '',
+      gender: u.gender || '',
+      avatarUrl: u.avatarUrl || null,
       online: isUserOnline(u.username),
       publicKey: u.publicKey || null,
       statusText: u.statusText || 'Available',
@@ -411,6 +727,28 @@ app.get('/api/users/search', requireAuth, async (req, res) => {
       requestedMe: (me.incomingRequests || []).includes(u.username),
     }));
   res.json({ users: results });
+});
+
+app.get('/api/users/:username/profile', requireAuth, async (req, res) => {
+  const target = await db.findUser(req.params.username);
+  if (!target || target.banned) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+  const me = req.user;
+  const isSelf = me.username === target.username;
+  const posts = await db.listPosts({ author: target.username, limit: 60 });
+  res.json({
+    profile: {
+      ...sanitize(target, { includeEmail: isSelf || me.role === 'admin' }),
+      online: isUserOnline(target.username),
+      friendCount: (target.friends || []).length,
+      isSelf,
+      isFriend: (me.friends || []).includes(target.username),
+      requestedByMe: (me.outgoingRequests || []).includes(target.username),
+      requestedMe: (me.incomingRequests || []).includes(target.username),
+    },
+    posts,
+  });
 });
 
 app.get('/api/users/:username/key', requireAuth, async (req, res) => {
@@ -422,6 +760,106 @@ app.get('/api/users/:username/key', requireAuth, async (req, res) => {
 app.get('/api/dm/:peer', requireAuth, async (req, res) => {
   const messages = await db.getDmHistory(req.user.username, req.params.peer, 100);
   res.json({ messages });
+});
+
+// ─────────────────────────────────────────────
+// Posts & Highlights REST APIs
+// ─────────────────────────────────────────────
+app.get('/api/posts', requireAuth, async (req, res) => {
+  const filter = (req.query.filter || 'all').toLowerCase();
+  const author = (req.query.author || '').trim();
+  const me = req.user;
+
+  let opts = { limit: 100 };
+  if (author) {
+    opts.author = author;
+  } else if (filter === 'mine') {
+    opts.author = me.username;
+  } else if (filter === 'friends') {
+    opts.authors = [...(me.friends || []), me.username];
+  } else if (filter === 'highlighted') {
+    opts.highlightedOnly = true;
+  }
+
+  const [posts, allUsers] = await Promise.all([db.listPosts(opts), db.listUsers()]);
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+  const enriched = posts.map((p) => {
+    const authorUser = userMap.get(p.author);
+    return {
+      ...p,
+      authorName: authorUser?.name || p.authorName || p.author,
+      authorAvatar: authorUser?.avatarUrl || null,
+      authorOnline: isUserOnline(p.author),
+    };
+  });
+  res.json({ posts: enriched });
+});
+
+app.post('/api/posts', requireAuth, async (req, res) => {
+  const { text, image, highlighted } = req.body || {};
+  const cleanText = (text || '').trim().slice(0, 1500);
+  if (!cleanText && !image) {
+    return res.status(400).json({ error: 'Post needs text or an image.' });
+  }
+  if (image && (typeof image !== 'string' || image.length > 5_000_000)) {
+    return res.status(400).json({ error: 'Image is too large (max ~3.5MB).' });
+  }
+
+  const post = await db.createPost({
+    id: `post-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    author: req.user.username,
+    authorName: req.user.name || req.user.username,
+    text: cleanText,
+    image: image || null,
+    highlighted: Boolean(highlighted),
+    likes: [],
+    createdAt: Date.now(),
+  });
+  await db.addAuditLog('POST_CREATE', req.user.username, post.id, post.highlighted ? 'Created highlighted post' : 'Created post');
+  broadcastToAll({ type: 'POSTS_UPDATE' });
+  res.status(201).json({ post });
+});
+
+app.post('/api/posts/:id/like', requireAuth, async (req, res) => {
+  const post = await db.getPostById(req.params.id);
+  if (!post) return res.status(404).json({ error: 'Post not found.' });
+  const likes = new Set(post.likes || []);
+  if (likes.has(req.user.username)) {
+    likes.delete(req.user.username);
+  } else {
+    likes.add(req.user.username);
+  }
+  const updated = await db.updatePost(post.id, { likes: [...likes] });
+  res.json({ post: updated });
+});
+
+app.post('/api/posts/:id/highlight', requireAuth, async (req, res) => {
+  const post = await db.getPostById(req.params.id);
+  if (!post) return res.status(404).json({ error: 'Post not found.' });
+  if (post.author !== req.user.username && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the post owner or an admin can highlight this post.' });
+  }
+  const updated = await db.updatePost(post.id, { highlighted: !post.highlighted });
+  await db.addAuditLog(
+    updated.highlighted ? 'POST_HIGHLIGHT' : 'POST_UNHIGHLIGHT',
+    req.user.username,
+    post.id,
+    `${updated.highlighted ? 'Highlighted' : 'Removed highlight from'} post`
+  );
+  broadcastToAll({ type: 'POSTS_UPDATE' });
+  res.json({ post: updated });
+});
+
+app.delete('/api/posts/:id', requireAuth, async (req, res) => {
+  const post = await db.getPostById(req.params.id);
+  if (!post) return res.status(404).json({ error: 'Post not found.' });
+  if (post.author !== req.user.username && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the post owner or an admin can delete this post.' });
+  }
+  await db.deletePost(post.id);
+  await db.addAuditLog('POST_DELETE', req.user.username, post.id, 'Post deleted');
+  broadcastToAll({ type: 'POSTS_UPDATE' });
+  res.json({ ok: true });
 });
 
 // ─────────────────────────────────────────────
@@ -439,7 +877,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
 
   const onlineUsers = getOnlineUsernames();
   const allUsers = allUsersRaw.map((u) => ({
-    ...sanitize(u),
+    ...sanitize(u, { includeEmail: true }),
     online: isUserOnline(u.username),
     friendCount: (u.friends || []).length,
   }));
@@ -452,12 +890,16 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
 
   res.json({
     database: db.isMongoConnected() ? 'MongoDB Atlas' : 'Local JSON Fallback',
+    emailConfigured: mailer.isMailConfigured(),
     stats: {
       totalUsers: allUsers.length,
+      verifiedUsers: allUsers.filter((u) => u.emailVerified !== false).length,
       onlineUsers: onlineUsers.length,
       totalRooms: roomsList.length,
       totalRoomMessages: counts.totalRoomMessages,
       totalEncryptedDms: counts.totalEncryptedDms,
+      totalPosts: counts.totalPosts || 0,
+      highlightedPosts: counts.highlightedPosts || 0,
       bannedUsers: allUsers.filter((u) => u.banned).length,
     },
     users: allUsers,
@@ -465,6 +907,19 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
     blockedWords,
     auditLogs,
   });
+});
+
+app.post('/api/admin/users/:username/verify', requireAuth, requireAdmin, async (req, res) => {
+  const target = await db.findUser(req.params.username);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+  const verified = req.body?.verified !== undefined ? Boolean(req.body.verified) : true;
+  const updated = await db.updateUser(target.username, {
+    emailVerified: verified,
+    verificationOtpHash: null,
+    verificationOtpExpiry: null,
+  });
+  await db.addAuditLog('ADMIN_VERIFY_USER', req.user.username, target.username, `Set emailVerified=${verified}`);
+  res.json({ ok: true, user: sanitize(updated) });
 });
 
 app.post('/api/admin/users/:username/ban', requireAuth, requireAdmin, async (req, res) => {
@@ -606,6 +1061,16 @@ app.post('/api/admin/blocked-words', requireAuth, requireAdmin, async (req, res)
   res.json({ ok: true, blockedWords: cleaned });
 });
 
+// SPA fallback for React client routes (Express)
+if (fs.existsSync(FRONTEND_BUILD)) {
+  app.get('*', (req, res) => {
+    if (req.path.startsWith('/api/')) {
+      return res.status(404).json({ error: 'API route not found.' });
+    }
+    res.sendFile(path.join(FRONTEND_BUILD, 'index.html'));
+  });
+}
+
 // ─────────────────────────────────────────────
 // WebSocket Server
 // ─────────────────────────────────────────────
@@ -631,6 +1096,10 @@ wss.on('connection', (ws) => {
         const user = await db.findUser(decoded.username);
         if (!user || user.banned) {
           sendTo(ws, { type: 'FORCE_LOGOUT', reason: user?.banned ? 'Account banned.' : 'User not found.' });
+          return;
+        }
+        if (user.emailVerified === false && user.role !== 'admin') {
+          sendTo(ws, { type: 'FORCE_LOGOUT', reason: 'Please verify your Gmail address first.' });
           return;
         }
 
@@ -891,7 +1360,28 @@ wss.on('connection', (ws) => {
         break;
       }
 
-      case 'CALL_OFFER':
+      // ─── Friends-Only WebRTC Calling ───
+      case 'CALL_OFFER': {
+        const c = clients.get(ws);
+        if (!c || !c.username || !data.target) return;
+        const me = await db.findUser(c.username);
+        const isFriend = Boolean(me && (me.friends || []).includes(data.target));
+        if (!isFriend) {
+          sendTo(ws, {
+            type: 'CALL_ERROR',
+            message: 'Audio/Video calls are only allowed after becoming friends! You can still chat normally.',
+          });
+          return;
+        }
+        const payload = { ...data, from: c.username };
+        if (userSockets.has(data.target)) {
+          sendToUsername(data.target, payload);
+        } else if (c.room) {
+          sendToUserInRoom(c.room, data.target, payload);
+        }
+        break;
+      }
+
       case 'CALL_ANSWER':
       case 'ICE_CANDIDATE':
       case 'CALL_REJECT':
@@ -931,7 +1421,7 @@ const https = require('https');
 const SELF_URL = process.env.RENDER_EXTERNAL_URL;
 if (SELF_URL) {
   setInterval(() => {
-    https.get(SELF_URL, () => {}).on('error', () => {});
+    https.get(`${SELF_URL}/health`, () => {}).on('error', () => {});
   }, 14 * 60 * 1000);
 }
 

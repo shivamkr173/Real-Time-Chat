@@ -5,12 +5,22 @@ let mongoConnected = false;
 
 const userSchema = new mongoose.Schema({
   username: { type: String, required: true, unique: true, index: true },
+  name: { type: String, default: '' },
+  email: { type: String, default: '', index: true },
+  dob: { type: String, default: '' },
+  gender: { type: String, default: 'Prefer not to say' },
+  emailVerified: { type: Boolean, default: false },
+  verificationOtpHash: { type: String, default: null },
+  verificationOtpExpiry: { type: Number, default: null },
+  resetOtpHash: { type: String, default: null },
+  resetOtpExpiry: { type: Number, default: null },
   passwordHash: { type: String, required: true },
   salt: { type: String, required: true },
   role: { type: String, enum: ['user', 'admin'], default: 'user' },
   banned: { type: Boolean, default: false },
   bio: { type: String, default: '' },
   statusText: { type: String, default: 'Available' },
+  avatarUrl: { type: String, default: null },
   publicKey: { type: mongoose.Schema.Types.Mixed, default: null },
   friends: { type: [String], default: [] },
   incomingRequests: { type: [String], default: [] },
@@ -63,6 +73,17 @@ const dmMessageSchema = new mongoose.Schema({
   timestamp: { type: Number, default: () => Date.now(), index: true },
 });
 
+const postSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  author: { type: String, required: true, index: true },
+  authorName: { type: String, default: '' },
+  text: { type: String, default: '' },
+  image: { type: String, default: null },
+  highlighted: { type: Boolean, default: false, index: true },
+  likes: { type: [String], default: [] },
+  createdAt: { type: Number, default: () => Date.now(), index: true },
+});
+
 const settingSchema = new mongoose.Schema({
   key: { type: String, required: true, unique: true },
   value: { type: mongoose.Schema.Types.Mixed },
@@ -81,6 +102,7 @@ const UserModel = mongoose.model('User', userSchema);
 const RoomModel = mongoose.model('Room', roomSchema);
 const RoomMessageModel = mongoose.model('RoomMessage', roomMessageSchema);
 const DmMessageModel = mongoose.model('DmMessage', dmMessageSchema);
+const PostModel = mongoose.model('Post', postSchema);
 const SettingModel = mongoose.model('Setting', settingSchema);
 const AuditLogModel = mongoose.model('AuditLog', auditLogSchema);
 
@@ -109,12 +131,17 @@ async function initDb() {
     mongoConnected = true;
     console.log('✅ Connected to MongoDB Atlas');
 
-    // Seed default admin if missing
+    // Seed default admin if missing, and ensure existing admin is verified
     const adminExists = await UserModel.findOne({ username: 'admin' }).lean();
     if (!adminExists) {
       const { salt, hash } = store.hashPassword('admin123');
       await UserModel.create({
         username: 'admin',
+        name: 'KRCC Administrator',
+        email: 'admin@krcc.app',
+        dob: '2000-01-01',
+        gender: 'Prefer not to say',
+        emailVerified: true,
         passwordHash: hash,
         salt,
         role: 'admin',
@@ -122,6 +149,11 @@ async function initDb() {
         bio: 'KRCC Administrator',
         statusText: 'Online',
       });
+    } else if (adminExists.emailVerified === false || adminExists.emailVerified === undefined) {
+      await UserModel.updateOne(
+        { username: 'admin' },
+        { $set: { emailVerified: true, email: adminExists.email || 'admin@krcc.app', name: adminExists.name || 'KRCC Administrator' } }
+      );
     }
 
     // Seed default rooms
@@ -166,6 +198,26 @@ async function findUserCI(username) {
   return key ? db.users[key] : null;
 }
 
+async function findUserByEmail(email) {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean) return null;
+  if (mongoConnected) {
+    const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return UserModel.findOne({ email: new RegExp(`^${escaped}$`, 'i') }).lean();
+  }
+  const db = store.getDb();
+  return Object.values(db.users).find((u) => (u.email || '').toLowerCase() === clean) || null;
+}
+
+async function findUserByIdentifier(identifier) {
+  const clean = (identifier || '').trim();
+  if (!clean) return null;
+  if (clean.includes('@')) {
+    return (await findUserByEmail(clean)) || (await findUserCI(clean));
+  }
+  return (await findUserCI(clean)) || (await findUserByEmail(clean));
+}
+
 async function findUser(username) {
   if (!username) return null;
   if (mongoConnected) {
@@ -206,6 +258,7 @@ async function listUsers() {
 async function deleteUser(username) {
   if (mongoConnected) {
     await UserModel.deleteOne({ username });
+    await PostModel.deleteMany({ author: username });
     await UserModel.updateMany(
       {},
       { $pull: { friends: username, incomingRequests: username, outgoingRequests: username } }
@@ -214,11 +267,71 @@ async function deleteUser(username) {
   }
   const db = store.getDb();
   delete db.users[username];
+  db.posts = (db.posts || []).filter((p) => p.author !== username);
   for (const u of Object.values(db.users)) {
     u.friends = (u.friends || []).filter((f) => f !== username);
     u.incomingRequests = (u.incomingRequests || []).filter((f) => f !== username);
     u.outgoingRequests = (u.outgoingRequests || []).filter((f) => f !== username);
   }
+  store.saveDb();
+}
+
+// ─── Posts & Highlights ───
+async function createPost(postObj) {
+  if (mongoConnected) {
+    const doc = await PostModel.create(postObj);
+    return doc.toObject();
+  }
+  const db = store.getDb();
+  if (!db.posts) db.posts = [];
+  db.posts.unshift(postObj);
+  store.saveDb();
+  return postObj;
+}
+
+async function getPostById(id) {
+  if (mongoConnected) {
+    return PostModel.findOne({ id }).lean();
+  }
+  const db = store.getDb();
+  return (db.posts || []).find((p) => p.id === id) || null;
+}
+
+async function listPosts({ author, authors, highlightedOnly, limit = 100 } = {}) {
+  if (mongoConnected) {
+    const query = {};
+    if (author) query.author = author;
+    if (Array.isArray(authors)) query.author = { $in: authors };
+    if (highlightedOnly) query.highlighted = true;
+    return PostModel.find(query).sort({ highlighted: -1, createdAt: -1 }).limit(limit).lean();
+  }
+  let list = [...(store.getDb().posts || [])];
+  if (author) list = list.filter((p) => p.author === author);
+  if (Array.isArray(authors)) list = list.filter((p) => authors.includes(p.author));
+  if (highlightedOnly) list = list.filter((p) => p.highlighted);
+  list.sort((a, b) => (Number(b.highlighted) - Number(a.highlighted)) || (b.createdAt - a.createdAt));
+  return list.slice(0, limit);
+}
+
+async function updatePost(id, patch) {
+  if (mongoConnected) {
+    return PostModel.findOneAndUpdate({ id }, { $set: patch }, { returnDocument: 'after' }).lean();
+  }
+  const db = store.getDb();
+  const post = (db.posts || []).find((p) => p.id === id);
+  if (!post) return null;
+  Object.assign(post, patch);
+  store.saveDb();
+  return post;
+}
+
+async function deletePost(id) {
+  if (mongoConnected) {
+    await PostModel.deleteOne({ id });
+    return;
+  }
+  const db = store.getDb();
+  db.posts = (db.posts || []).filter((p) => p.id !== id);
   store.saveDb();
 }
 
@@ -371,16 +484,20 @@ async function getAuditLogs(limit = 100) {
 
 async function getMessageCounts() {
   if (mongoConnected) {
-    const [roomCount, dmCount] = await Promise.all([
+    const [roomCount, dmCount, postCount, highlightedCount] = await Promise.all([
       RoomMessageModel.countDocuments(),
       DmMessageModel.countDocuments(),
+      PostModel.countDocuments(),
+      PostModel.countDocuments({ highlighted: true }),
     ]);
-    return { totalRoomMessages: roomCount, totalEncryptedDms: dmCount };
+    return { totalRoomMessages: roomCount, totalEncryptedDms: dmCount, totalPosts: postCount, highlightedPosts: highlightedCount };
   }
   const db = store.getDb();
   const totalRoomMessages = Object.values(db.roomHistory).reduce((a, b) => a + b.length, 0);
   const totalEncryptedDms = Object.values(db.dmHistory).reduce((a, b) => a + b.length, 0);
-  return { totalRoomMessages, totalEncryptedDms };
+  const totalPosts = (db.posts || []).length;
+  const highlightedPosts = (db.posts || []).filter((p) => p.highlighted).length;
+  return { totalRoomMessages, totalEncryptedDms, totalPosts, highlightedPosts };
 }
 
 async function getRoomMessageCountsMap() {
@@ -400,11 +517,18 @@ module.exports = {
   initDb,
   isMongoConnected,
   findUserCI,
+  findUserByEmail,
+  findUserByIdentifier,
   findUser,
   createUser,
   updateUser,
   listUsers,
   deleteUser,
+  createPost,
+  getPostById,
+  listPosts,
+  updatePost,
+  deletePost,
   listRooms,
   ensureRoom,
   deleteRoom,

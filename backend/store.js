@@ -35,6 +35,23 @@ function verifyPassword(password, salt, expectedHash) {
   return crypto.timingSafeEqual(a, b);
 }
 
+function generateOtp() {
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+function hashOtp(otp) {
+  return crypto.createHmac('sha256', TOKEN_SECRET).update(String(otp)).digest('hex');
+}
+
+function verifyOtpHash(otp, expectedHash) {
+  if (!otp || !expectedHash) return false;
+  const actual = hashOtp(String(otp).trim());
+  const a = Buffer.from(actual, 'hex');
+  const b = Buffer.from(expectedHash, 'hex');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 function signToken(payload) {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const body = Buffer.from(JSON.stringify({ ...payload, iat: Date.now() })).toString('base64url');
@@ -58,28 +75,41 @@ function verifyToken(token) {
   }
 }
 
-function createInitialDb() {
+function createAdminUser() {
   const adminCreds = hashPassword('admin123');
   return {
+    username: 'admin',
+    name: 'KRCC Administrator',
+    email: 'admin@krcc.app',
+    dob: '2000-01-01',
+    gender: 'Prefer not to say',
+    emailVerified: true,
+    passwordHash: adminCreds.hash,
+    salt: adminCreds.salt,
+    role: 'admin',
+    banned: false,
+    bio: 'Official KRCC Chat Administrator',
+    statusText: 'Online',
+    avatarUrl: null,
+    publicKey: null,
+    friends: [],
+    incomingRequests: [],
+    outgoingRequests: [],
+    createdAt: Date.now(),
+    lastSeen: Date.now(),
+  };
+}
+
+function createInitialDb() {
+  return {
     users: {
-      admin: {
-        username: 'admin',
-        passwordHash: adminCreds.hash,
-        salt: adminCreds.salt,
-        role: 'admin',
-        banned: false,
-        publicKey: null,
-        friends: [],
-        incomingRequests: [],
-        outgoingRequests: [],
-        createdAt: Date.now(),
-        lastSeen: Date.now(),
-      },
+      admin: createAdminUser(),
     },
     rooms: [...DEFAULT_ROOMS],
     blockedWords: [...DEFAULT_BLOCKED_WORDS],
     dmHistory: {},
     roomHistory: {},
+    posts: [],
     auditLogs: [
       {
         id: `log-${Date.now()}`,
@@ -106,22 +136,12 @@ function loadDb() {
       if (!db.blockedWords) db.blockedWords = [...DEFAULT_BLOCKED_WORDS];
       if (!db.dmHistory) db.dmHistory = {};
       if (!db.roomHistory) db.roomHistory = {};
+      if (!db.posts) db.posts = [];
       if (!db.auditLogs) db.auditLogs = [];
       if (!db.users.admin) {
-        const adminCreds = hashPassword('admin123');
-        db.users.admin = {
-          username: 'admin',
-          passwordHash: adminCreds.hash,
-          salt: adminCreds.salt,
-          role: 'admin',
-          banned: false,
-          publicKey: null,
-          friends: [],
-          incomingRequests: [],
-          outgoingRequests: [],
-          createdAt: Date.now(),
-          lastSeen: Date.now(),
-        };
+        db.users.admin = createAdminUser();
+      } else if (db.users.admin.emailVerified === undefined) {
+        db.users.admin.emailVerified = true;
       }
     } catch {
       db = createInitialDb();
@@ -162,13 +182,21 @@ function addAuditLog(action, actor, target, details) {
   saveDb();
 }
 
-function sanitizeUser(user) {
+function sanitizeUser(user, { includeEmail = true } = {}) {
   if (!user) return null;
   return {
     username: user.username,
+    name: user.name || user.username,
+    ...(includeEmail ? { email: user.email || '' } : {}),
+    dob: user.dob || '',
+    gender: user.gender || 'Prefer not to say',
+    emailVerified: user.emailVerified !== false,
     role: user.role,
     banned: user.banned,
-    publicKey: user.publicKey,
+    bio: user.bio || '',
+    statusText: user.statusText || 'Available',
+    avatarUrl: user.avatarUrl || null,
+    publicKey: user.publicKey || null,
     friends: user.friends || [],
     incomingRequests: user.incomingRequests || [],
     outgoingRequests: user.outgoingRequests || [],
@@ -203,6 +231,9 @@ module.exports = {
   saveDb,
   hashPassword,
   verifyPassword,
+  generateOtp,
+  hashOtp,
+  verifyOtpHash,
   signToken,
   verifyToken,
   addAuditLog,

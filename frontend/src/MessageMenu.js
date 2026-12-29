@@ -347,12 +347,102 @@ export function CallsHistoryTab({
   onDeleteOne,
   onClearAll,
   onOpenProfile,
+  onOpenAddFriend,
 }) {
+  const [friendQ, setFriendQ] = useState('');
   const friendSet = new Set(friends.map((f) => f.username));
+  const query = friendQ.trim().toLowerCase();
+  const quickCallFriends = [...friends]
+    .filter((f) => !query || (f.username || '').toLowerCase().includes(query) || (f.name || '').toLowerCase().includes(query))
+    .sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)));
 
   return (
     <div className="sidebar-scroll">
       <div className="sidebar-title-row">
+        <span className="sidebar-title">Start a Call</span>
+        {onOpenAddFriend && (
+          <button className="mini-add-btn" onClick={onOpenAddFriend} title="Find & add friends to call">
+            + Add
+          </button>
+        )}
+      </div>
+
+      {friends.length > 4 && (
+        <div className="friend-filter-box" style={{ paddingTop: 0 }}>
+          <input
+            className="friend-search-inp"
+            placeholder="Search friend to call..."
+            value={friendQ}
+            onChange={(e) => setFriendQ(e.target.value)}
+          />
+        </div>
+      )}
+
+      {friends.length === 0 ? (
+        <div className="calls-empty-friends">
+          <p className="sidebar-empty" style={{ padding: '6px 10px' }}>
+            Call karne ke liye pehle friends add karein.
+          </p>
+          {onOpenAddFriend && (
+            <button className="calls-add-cta" onClick={onOpenAddFriend}>
+              + Find Friends
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="calls-quick-list">
+          {quickCallFriends.map((f) => (
+            <div key={`qc-${f.username}`} className="call-log-row quick">
+              <div
+                className="call-log-avatar-wrap"
+                onClick={() => onOpenProfile && onOpenProfile(f.username)}
+                title={`View ${f.username}'s profile`}
+              >
+                <div className="call-log-avatar">
+                  {f.avatarUrl ? (
+                    <img src={f.avatarUrl} alt={f.username} />
+                  ) : (
+                    <span>{(f.username?.[0] || '?').toUpperCase()}</span>
+                  )}
+                </div>
+                <span className={`qc-dot ${f.online ? 'on' : ''}`} />
+              </div>
+              <div className="call-log-meta">
+                <div className="call-log-name">{f.name || f.username}</div>
+                <div className="call-log-sub">
+                  {f.online ? '● Online' : '○ Offline'} · @{f.username}
+                </div>
+              </div>
+              <div className="call-log-actions">
+                <button
+                  className="call-log-btn voice"
+                  onClick={() => onCallBack(f.username, 'audio')}
+                  title={`Voice call ${f.username}`}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z" />
+                  </svg>
+                </button>
+                <button
+                  className="call-log-btn video"
+                  onClick={() => onCallBack(f.username, 'video')}
+                  title={`Video call ${f.username}`}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <polygon points="23 7 16 12 23 17 23 7" />
+                    <rect x="1" y="5" width="15" height="14" rx="2" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          ))}
+          {quickCallFriends.length === 0 && (
+            <p className="sidebar-empty" style={{ padding: '6px 10px' }}>No matching friends.</p>
+          )}
+        </div>
+      )}
+
+      <div className="sidebar-title-row" style={{ marginTop: 6, borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: 12 }}>
         <span className="sidebar-title">Call History</span>
         {calls.length > 0 && (
           <button
@@ -370,8 +460,8 @@ export function CallsHistoryTab({
       </div>
 
       {calls.length === 0 && (
-        <p className="sidebar-empty">
-          No calls yet.<br />
+        <p className="sidebar-empty" style={{ paddingTop: 6 }}>
+          No recent calls.<br />
           <span style={{ fontSize: 11, opacity: 0.75 }}>Call history alag rehti hai — chats hamesha safe rahengi.</span>
         </p>
       )}
@@ -415,11 +505,20 @@ export function CallsHistoryTab({
             <div className="call-log-actions">
               {friendSet.has(primary) && (
                 <button
-                  className="call-log-btn"
+                  className={`call-log-btn ${isVideo ? 'video' : 'voice'}`}
                   onClick={() => onCallBack(primary, isVideo ? 'video' : 'audio')}
                   title={`Call ${primary} back`}
                 >
-                  {isVideo ? '📹' : '📞'}
+                  {isVideo ? (
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                      <polygon points="23 7 16 12 23 17 23 7" />
+                      <rect x="1" y="5" width="15" height="14" rx="2" />
+                    </svg>
+                  ) : (
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z" />
+                    </svg>
+                  )}
                 </button>
               )}
               <button

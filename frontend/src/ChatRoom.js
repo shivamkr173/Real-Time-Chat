@@ -473,6 +473,8 @@ export default function ChatRoom({
   const recChunks = useRef([]);
   const inputRef = useRef(null);
   const emojiRef = useRef(null);
+  const moreMenuRef = useRef(null);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
   const activeChatRef = useRef(activeChat);
   activeChatRef.current = activeChat;
 
@@ -499,7 +501,7 @@ export default function ChatRoom({
     isMuted, isCamOff, facingMode, callTimer,
     minimized, setMinimized, showAddModal, setShowAddModal,
     startCall, addParticipant, acceptCall, rejectCall, endCall, toggleMute, toggleCam, switchCamera,
-    isScreenSharing, toggleScreenShare,
+    isScreenSharing, toggleScreenShare, ringBlocked, enableRingSound,
   } = useGroupWebRTC(room, username, showToast, token);
 
   // Helper to decrypt a DM payload
@@ -831,7 +833,10 @@ export default function ChatRoom({
   }, [roomMessages, dmMessages, typers]);
 
   useEffect(() => {
-    const h = (e) => { if (emojiRef.current && !emojiRef.current.contains(e.target)) setShowEmoji(false); };
+    const h = (e) => {
+      if (emojiRef.current && !emojiRef.current.contains(e.target)) setShowEmoji(false);
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target)) setShowMoreMenu(false);
+    };
     document.addEventListener('mousedown', h);
     return () => document.removeEventListener('mousedown', h);
   }, []);
@@ -1529,6 +1534,8 @@ export default function ChatRoom({
         isScreenSharing={isScreenSharing}
         onToggleScreenShare={toggleScreenShare}
         onAddParticipant={addParticipant}
+        ringBlocked={ringBlocked}
+        onEnableRingSound={enableRingSound}
       />
 
       {ctxMenu && (
@@ -2001,12 +2008,12 @@ export default function ChatRoom({
           <div className="room-info">
             {activeChat.type === 'posts' ? (
               <>
-                <span className="e2ee-pill">⭐ Feed</span>
+                <span className="e2ee-pill">⭐<span className="e2ee-pill-text"> Feed</span></span>
                 <span className="room-name">Posts &amp; Highlights</span>
               </>
             ) : activeChat.type === 'dm' ? (
               <>
-                <span className="e2ee-pill">🔒 E2EE Private</span>
+                <span className="e2ee-pill">🔒<span className="e2ee-pill-text"> E2EE Private</span></span>
                 <span className="room-name" style={{ cursor: 'pointer' }} onClick={() => openUserProfile(activeChat.peer)}>
                   @{activeChat.peer}
                 </span>
@@ -2015,7 +2022,7 @@ export default function ChatRoom({
               <>
                 <span className="room-hash">#</span>
                 <span className="room-name">{room}</span>
-                {isPrivateRoom && <span className="e2ee-pill">🔒 Encrypted</span>}
+                {isPrivateRoom && <span className="e2ee-pill">🔒<span className="e2ee-pill-text"> Encrypted</span></span>}
               </>
             )}
           </div>
@@ -2023,14 +2030,14 @@ export default function ChatRoom({
 
         <div className="chat-header-right">
           <button
-            className={`hdr-filter-btn ${activeChat.type === 'posts' ? 'active' : ''}`}
+            className={`hdr-filter-btn hdr-desktop-only ${activeChat.type === 'posts' ? 'active' : ''}`}
             onClick={() => setActiveChat((prev) => (prev.type === 'posts' ? { type: 'room', name: room } : { type: 'posts' }))}
             title="Posts & Highlights"
           >
             ⭐ Posts
           </button>
           <button
-            className="hdr-filter-btn"
+            className="hdr-filter-btn hdr-desktop-only"
             onClick={() => setShowAddFriend(true)}
             title="Search & Find Users"
           >
@@ -2038,7 +2045,7 @@ export default function ChatRoom({
           </button>
           {activeChat.type !== 'posts' && (
             <button
-              className={`hdr-filter-btn ${showFilterBar ? 'active' : ''}`}
+              className={`hdr-filter-btn hdr-desktop-only ${showFilterBar ? 'active' : ''}`}
               onClick={() => setShowFilterBar((v) => !v)}
               title="Search & Filter Messages"
             >
@@ -2046,31 +2053,97 @@ export default function ChatRoom({
             </button>
           )}
           {activeChat.type === 'room' && (
-            <span className="online-badge"><span className="online-dot" />{roomUsers.length}</span>
+            <span className="online-badge hdr-desktop-only"><span className="online-dot" />{roomUsers.length}</span>
           )}
           <button
             className="hdr-call-btn voice"
             onClick={handleVoiceCall}
             title="Friends-only Voice call"
           >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2A19.79 19.79 0 0 1 1 5.18 2 2 0 0 1 3 3h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L7.91 10.96a16 16 0 0 0 6.29 6.29l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2A19.79 19.79 0 0 1 1 5.18 2 2 0 0 1 3 3h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L7.91 10.96a16 16 0 0 0 6.29 6.29l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
           </button>
           <button
             className="hdr-call-btn video"
             onClick={handleVideoCall}
             title="Friends-only Video call"
           >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
           </button>
-          <button className="hdr-filter-btn" onClick={() => { setUserPanelTab('profile'); setShowUserPanel(true); }} title="User Panel & Profile">
+          <button className="hdr-filter-btn hdr-desktop-only" onClick={() => { setUserPanelTab('profile'); setShowUserPanel(true); }} title="User Panel & Profile">
             👤 Profile
           </button>
           {currentUser.role === 'admin' && (
-            <button className="hdr-admin-btn" onClick={onOpenAdmin} title="Open Admin Panel">
+            <button className="hdr-admin-btn hdr-desktop-only" onClick={onOpenAdmin} title="Open Admin Panel">
               🛡️ Admin
             </button>
           )}
-          <button className="leave-btn" onClick={onLogout} title="Logout">Logout</button>
+          <button className="leave-btn hdr-desktop-only" onClick={onLogout} title="Logout">Logout</button>
+
+          {/* Mobile ⋮ overflow menu */}
+          <div className="hdr-mobile-more-wrap" ref={moreMenuRef}>
+            <button
+              className="icon-btn"
+              onClick={() => setShowMoreMenu((v) => !v)}
+              title="More options"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                <circle cx="12" cy="5" r="2" />
+                <circle cx="12" cy="12" r="2" />
+                <circle cx="12" cy="19" r="2" />
+              </svg>
+            </button>
+            {showMoreMenu && (
+              <div className="hdr-more-menu">
+                <button
+                  className={`hdr-more-item ${activeChat.type === 'posts' ? 'active' : ''}`}
+                  onClick={() => { setShowMoreMenu(false); setActiveChat((prev) => (prev.type === 'posts' ? { type: 'room', name: room } : { type: 'posts' })); }}
+                >
+                  ⭐ Posts &amp; Highlights
+                </button>
+                <button
+                  className="hdr-more-item"
+                  onClick={() => { setShowMoreMenu(false); setShowAddFriend(true); }}
+                >
+                  👥 Find &amp; Add Friend
+                </button>
+                {activeChat.type !== 'posts' && (
+                  <button
+                    className={`hdr-more-item ${showFilterBar ? 'active' : ''}`}
+                    onClick={() => { setShowMoreMenu(false); setShowFilterBar((v) => !v); }}
+                  >
+                    🔍 Search &amp; Filter
+                  </button>
+                )}
+                <button
+                  className="hdr-more-item"
+                  onClick={() => { setShowMoreMenu(false); setSidebarOpen(true); setSidebarTab('calls'); fetchCallLogs(); }}
+                >
+                  📞 Calls &amp; History
+                </button>
+                <button
+                  className="hdr-more-item"
+                  onClick={() => { setShowMoreMenu(false); setUserPanelTab('profile'); setShowUserPanel(true); }}
+                >
+                  👤 Profile &amp; Settings
+                </button>
+                {currentUser.role === 'admin' && (
+                  <button
+                    className="hdr-more-item admin"
+                    onClick={() => { setShowMoreMenu(false); onOpenAdmin(); }}
+                  >
+                    🛡️ Admin Panel
+                  </button>
+                )}
+                <div className="hdr-more-sep" />
+                <button
+                  className="hdr-more-item danger"
+                  onClick={() => { setShowMoreMenu(false); onLogout(); }}
+                >
+                  🚪 Logout
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -2149,6 +2222,7 @@ export default function ChatRoom({
               onDeleteOne={deleteOneCallLog}
               onClearAll={clearCallHistory}
               onOpenProfile={openUserProfile}
+              onOpenAddFriend={() => setShowAddFriend(true)}
             />
           ) : sidebarTab === 'rooms' ? (
             <div className="sidebar-scroll">
@@ -2473,9 +2547,9 @@ export default function ChatRoom({
               className="chat-input"
               placeholder={
                 activeChat.type === 'dm'
-                  ? `🔒 Encrypted message to @${activeChat.peer}`
+                  ? `Message @${activeChat.peer}`
                   : isPrivateRoom
-                    ? `🔒 Encrypted message in #${room}`
+                    ? `🔒 Message #${room}`
                     : `Message #${room}`
               }
               value={input}

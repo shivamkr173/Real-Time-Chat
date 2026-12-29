@@ -8,16 +8,121 @@ const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.relay.metered.ca:80' },
 ];
 
-function buildRtcConfig(iceServers) {
-  return {
-    iceServers: Array.isArray(iceServers) && iceServers.length ? iceServers : DEFAULT_ICE_SERVERS,
-    iceCandidatePoolSize: 2,
+function iceListHasTurn(list = []) {
+  return list.some((s) => {
+    const u = s?.urls;
+    if (Array.isArray(u)) return u.some((x) => /^turns?:/i.test(String(x || '').trim()));
+    return /^turns?:/i.test(String(u || '').trim());
+  });
+}
+
+function buildRtcConfig(iceServers, forceRelay = false) {
+  const list = Array.isArray(iceServers) && iceServers.length ? iceServers : DEFAULT_ICE_SERVERS;
+  const hasTurn = iceListHasTurn(list);
+  const cfg = {
+    iceServers: list,
+    iceCandidatePoolSize: hasTurn ? 4 : 2,
     bundlePolicy: 'max-bundle',
     rtcpMuxPolicy: 'require',
   };
+  if (forceRelay && hasTurn) {
+    cfg.iceTransportPolicy = 'relay';
+  }
+  return cfg;
 }
+
+// ─────────────────────────────────────────────
+// Instagram / WhatsApp-style Synthesized Ringtone & Vibration
+// (Zero external audio files needed — works on web & mobile!)
+// ─────────────────────────────────────────────
+let ringAudioCtx = null;
+
+function getRingAudioCtx() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!ringAudioCtx || ringAudioCtx.state === 'closed') {
+      ringAudioCtx = new AudioCtx();
+    }
+    if (ringAudioCtx.state === 'suspended') {
+      ringAudioCtx.resume().catch(() => {});
+    }
+    return ringAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function playTone(ctx, freq, startOffset, duration, gainPeak = 0.14, type = 'sine') {
+  try {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, ctx.currentTime + startOffset);
+    gain.gain.setValueAtTime(0.0001, ctx.currentTime + startOffset);
+    gain.gain.exponentialRampToValueAtTime(gainPeak, ctx.currentTime + startOffset + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + startOffset + duration);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(ctx.currentTime + startOffset);
+    osc.stop(ctx.currentTime + startOffset + duration + 0.02);
+  } catch {}
+}
+
+function playIncomingBurst() {
+  const ctx = getRingAudioCtx();
+  if (!ctx || ctx.state !== 'running') return false;
+  // Warm pleasant double-chime arpeggio (Instagram/WhatsApp feel)
+  playTone(ctx, 587.33, 0.0, 0.24, 0.16, 'triangle');
+  playTone(ctx, 880.0, 0.16, 0.26, 0.14, 'sine');
+  playTone(ctx, 1174.66, 0.34, 0.42, 0.12, 'sine');
+  playTone(ctx, 880.0, 0.92, 0.24, 0.13, 'triangle');
+  playTone(ctx, 1174.66, 1.08, 0.38, 0.14, 'sine');
+  return true;
+}
+
+function playOutgoingRingbackBurst() {
+  const ctx = getRingAudioCtx();
+  if (!ctx || ctx.state !== 'running') return false;
+  // Gentle standard ringback (440 + 480 Hz)
+  playTone(ctx, 440, 0.0, 1.05, 0.06, 'sine');
+  playTone(ctx, 480, 0.0, 1.05, 0.06, 'sine');
+  return true;
+}
+
+function triggerCallVibration() {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate([450, 200, 450, 200, 400]);
+    }
+  } catch {}
+}
+
+function stopCallVibration() {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(0);
+    }
+  } catch {}
+}
+
+function requestNotificationPermissionSafe() {
+  try {
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {});
+    }
+  } catch {}
+}
+
+const BellRingIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+    <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+  </svg>
+);
 
 const COLORS = ['#00d4ff', '#ff6b6b', '#ffd93d', '#6bcb77', '#c77dff', '#ff9f43', '#48dbfb', '#ff6b81', '#a8edea'];
 function getColor(name = '') {
@@ -218,22 +323,116 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
   const [minimized, setMinimized] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
   const [facingMode, setFacingMode] = useState('user');
+  const [ringBlocked, setRingBlocked] = useState(false);
+  const origTitleRef = useRef(typeof document !== 'undefined' ? document.title : 'KRCC Chat');
+  const browserNotifRef = useRef(null);
+
+  const fetchIceServers = useCallback(async (timeoutMs = 3000) => {
+    if (!token) return iceServersRef.current;
+    try {
+      const res = await Promise.race([
+        apiFetch('/api/ice-servers', { token }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('ice-timeout')), timeoutMs)),
+      ]);
+      if (Array.isArray(res?.iceServers) && res.iceServers.length) {
+        iceServersRef.current = res.iceServers;
+        hasTurnRef.current = Boolean(res.hasTurn) || iceListHasTurn(res.iceServers);
+      }
+    } catch {}
+    return iceServersRef.current;
+  }, [token]);
 
   // Pre-fetch ICE/TURN config on mount so starting/accepting a call has zero HTTP delay
   useEffect(() => {
     if (!token) return;
-    let cancelled = false;
-    apiFetch('/api/ice-servers', { token })
-      .then((res) => {
-        if (cancelled) return;
-        if (Array.isArray(res?.iceServers) && res.iceServers.length) {
-          iceServersRef.current = res.iceServers;
-          hasTurnRef.current = Boolean(res.hasTurn);
+    fetchIceServers(5000);
+  }, [token, fetchIceServers]);
+
+  // Unlock Web Audio context on first user tap/click so incoming ringtones play cleanly on mobile
+  useEffect(() => {
+    const unlock = () => {
+      const ctx = getRingAudioCtx();
+      if (ctx && ctx.state === 'running') setRingBlocked(false);
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  // Instagram/WhatsApp-style ringing audio, mobile vibration, tab title pulse & browser Notification
+  useEffect(() => {
+    const status = callState.status;
+    let ringIv = null;
+    let titleIv = null;
+    let flip = false;
+
+    const clearNotif = () => {
+      if (browserNotifRef.current) {
+        try { browserNotifRef.current.close(); } catch {}
+        browserNotifRef.current = null;
+      }
+    };
+
+    if (status === 'incoming') {
+      const fromName = callState.participantProfiles?.[callState.from]?.displayName || callState.from || 'Someone';
+      const label = callState.type === 'video' ? 'video' : 'voice';
+
+      const ok = playIncomingBurst();
+      setRingBlocked(!ok);
+      triggerCallVibration();
+
+      ringIv = setInterval(() => {
+        const played = playIncomingBurst();
+        if (played) setRingBlocked(false);
+        triggerCallVibration();
+      }, 2400);
+
+      // Flash browser tab title so user notices even if looking at another tab
+      titleIv = setInterval(() => {
+        flip = !flip;
+        document.title = flip ? `📞 ${fromName} calling…` : origTitleRef.current;
+      }, 900);
+
+      // Show native browser notification if granted (especially helpful when tab is hidden)
+      try {
+        if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+          clearNotif();
+          const n = new Notification(`Incoming ${label} call`, {
+            body: `${fromName} is calling you on KRCC Chat`,
+            tag: `krcc-call-${callState.callId || fromName}`,
+            requireInteraction: true,
+          });
+          n.onclick = () => {
+            try { window.focus(); } catch {}
+            n.close();
+          };
+          browserNotifRef.current = n;
         }
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [token]);
+      } catch {}
+    } else if (status === 'calling') {
+      setRingBlocked(false);
+      playOutgoingRingbackBurst();
+      ringIv = setInterval(() => {
+        playOutgoingRingbackBurst();
+      }, 3400);
+    } else {
+      setRingBlocked(false);
+      stopCallVibration();
+      clearNotif();
+      if (typeof document !== 'undefined') document.title = origTitleRef.current;
+    }
+
+    return () => {
+      if (ringIv) clearInterval(ringIv);
+      if (titleIv) clearInterval(titleIv);
+      stopCallVibration();
+      clearNotif();
+      if (typeof document !== 'undefined') document.title = origTitleRef.current;
+    };
+  }, [callState.status, callState.callId, callState.from, callState.type, callState.participantProfiles]);
 
   const notify = useCallback((msg) => {
     if (toastRef.current) toastRef.current(msg);
@@ -358,6 +557,12 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     iceRestartedRef.current.set(peer, true);
     setPeerStatus((prev) => ({ ...prev, [peer]: 'reconnecting' }));
     try {
+      // On stubborn 5G / symmetric NATs, switch ICE restart to TURN relay when available
+      if (hasTurnRef.current && typeof conn.setConfiguration === 'function') {
+        try {
+          conn.setConfiguration(buildRtcConfig(iceServersRef.current, true));
+        } catch {}
+      }
       const offer = await conn.createOffer({ iceRestart: true });
       await conn.setLocalDescription(offer);
       socket.send({
@@ -431,7 +636,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
           if (conn.iceConnectionState === 'disconnected' && pcsRef.current.get(peer) === conn) {
             triggerIceRestart(peer, conn, callId);
           }
-        }, 2500);
+        }, 1800);
       } else if (s === 'failed') {
         if (!iceRestartedRef.current.get(peer)) {
           triggerIceRestart(peer, conn, callId);
@@ -532,7 +737,12 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       addParticipant(target);
       return;
     }
+    getRingAudioCtx();
+    requestNotificationPermissionSafe();
     try {
+      if (!hasTurnRef.current) {
+        await fetchIceServers(2000);
+      }
       const reqType = callType === 'video' ? 'video' : 'audio';
       const { stream } = await acquireMedia(reqType, 'user');
       callTypeRef.current = reqType;
@@ -569,12 +779,17 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       notify('Mic/Camera access failed: ' + err.message);
       cleanup();
     }
-  }, [acquireMedia, addParticipant, cleanup, notify, room]);
+  }, [acquireMedia, addParticipant, cleanup, fetchIceServers, notify, room]);
 
   const acceptCall = useCallback(async () => {
     const incoming = pendingIncomingRef.current;
     if (!incoming) return;
+    getRingAudioCtx();
+    requestNotificationPermissionSafe();
     try {
+      if (!hasTurnRef.current) {
+        await fetchIceServers(2000);
+      }
       const reqType = incoming.callType === 'video' ? 'video' : 'audio';
       callTypeRef.current = reqType;
       callIdRef.current = incoming.callId;
@@ -596,7 +811,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       socket.send({ type: 'CALL_DECLINE', callId: incoming.callId });
       cleanup();
     }
-  }, [acquireMedia, cleanup, notify]);
+  }, [acquireMedia, cleanup, fetchIceServers, notify]);
 
   const rejectCall = useCallback(() => {
     const incoming = pendingIncomingRef.current;
@@ -1004,6 +1219,13 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     switchCamera,
     isScreenSharing,
     toggleScreenShare,
+    ringBlocked,
+    enableRingSound: () => {
+      getRingAudioCtx();
+      requestNotificationPermissionSafe();
+      const ok = playIncomingBurst();
+      if (ok) setRingBlocked(false);
+    },
   };
 }
 
@@ -1076,8 +1298,8 @@ function VideoTile({
   const statusText = (() => {
     if (camOff) return 'Camera off';
     if (isLocal) return 'Starting camera…';
-    if (connStatus === 'failed') return 'Network blocked (Wi-Fi/TURN needed)';
-    if (connStatus === 'reconnecting') return 'Reconnecting…';
+    if (connStatus === 'failed') return 'Network blocked — try Wi-Fi or reconnect';
+    if (connStatus === 'reconnecting') return 'Trying relay server…';
     return 'Connecting video…';
   })();
 
@@ -1248,6 +1470,8 @@ export function GroupCallOverlay({
   isScreenSharing = false,
   onToggleScreenShare,
   onAddParticipant,
+  ringBlocked = false,
+  onEnableRingSound,
 }) {
   const [pipPos, setPipPos] = useState(null);
   const dragRef = useRef(null);
@@ -1431,52 +1655,81 @@ export function GroupCallOverlay({
         </div>
       )}
 
-      {(!minimized || isIncoming) && (
+      {isIncoming && (
+        <div className="gc-incoming-overlay">
+          <div className="gc-inc-banner" role="alertdialog" aria-live="assertive">
+            <div className="gc-inc-topbar">
+              <span className="gc-inc-badge">
+                <span className="gc-ring-bell"><BellRingIcon /></span>
+                <span>{isVideo ? 'Incoming Video Call' : 'Incoming Voice Call'}</span>
+              </span>
+              {ringBlocked && onEnableRingSound && (
+                <button className="gc-sound-chip" onClick={onEnableRingSound} title="Tap to play ringtone">
+                  🔊 Ring Sound
+                </button>
+              )}
+            </div>
+
+            <div className="gc-inc-profile-row">
+              <div className="gc-avatar-pulse">
+                <CallAvatar name={callState.from || '?'} src={profiles[callState.from]?.avatar} size={82} />
+                <div className="gc-ring r1" />
+                <div className="gc-ring r2" />
+                <div className="gc-ring r3" />
+              </div>
+              <h2 className="gc-inc-title">{callTitle}</h2>
+              <p className="gc-inc-sub">
+                @{callState.from} · {subStatus}
+              </p>
+              {isGroup && (
+                <div className="gc-inc-chips">
+                  {(callState.participants || []).map((u) => (
+                    <span key={u} className="gc-inc-chip">{profiles[u]?.displayName || u}</span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="gc-inc-actions">
+              <button className="gc-inc-action-btn reject" onClick={onReject} title="Decline call">
+                <PhoneOffIcon />
+                <span>Decline</span>
+              </button>
+              <button className="gc-inc-action-btn accept" onClick={onAccept} title="Accept call">
+                <PhoneAcceptIcon />
+                <span>Accept</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {!minimized && !isIncoming && (
         <div className="gc-backdrop">
           <div className={`gc-modal ${isVideo && isActive ? 'video-active' : 'audio-mode'}`}>
-            {!isIncoming && (
-              <div className="gc-header">
-                <div className="gc-header-left">
-                  <button className="gc-hdr-btn" onClick={() => setMinimized(true)} title="Minimize & Chat">
-                    <MinimizeIcon />
-                    <span>Chat</span>
-                  </button>
-                </div>
-                <div className="gc-header-center">
-                  <div className="gc-header-title">{callTitle}</div>
-                  <div className="gc-header-sub">
-                    {isActive && <span className="gc-live-dot" />}
-                    {subStatus}
-                  </div>
-                </div>
-                <div className="gc-header-right">
-                  <button className="gc-hdr-btn add" onClick={() => setShowAddModal(true)} title="Add friend to call">
-                    <AddPersonIcon />
-                    <span>Add</span>
-                  </button>
+            <div className="gc-header">
+              <div className="gc-header-left">
+                <button className="gc-hdr-btn" onClick={() => setMinimized(true)} title="Minimize & Chat">
+                  <MinimizeIcon />
+                  <span>Chat</span>
+                </button>
+              </div>
+              <div className="gc-header-center">
+                <div className="gc-header-title">{callTitle}</div>
+                <div className="gc-header-sub">
+                  {isActive && <span className="gc-live-dot" />}
+                  {subStatus}
                 </div>
               </div>
-            )}
+              <div className="gc-header-right">
+                <button className="gc-hdr-btn add" onClick={() => setShowAddModal(true)} title="Add friend to call">
+                  <AddPersonIcon />
+                  <span>Add</span>
+                </button>
+              </div>
+            </div>
 
-            {isIncoming ? (
-              <div className="gc-incoming-stage">
-                <div className="gc-avatar-pulse">
-                  <CallAvatar name={callState.from || '?'} src={profiles[callState.from]?.avatar} size={86} />
-                  <div className="gc-ring r1" />
-                  <div className="gc-ring r2" />
-                  <div className="gc-ring r3" />
-                </div>
-                <h2 className="gc-inc-title">{callTitle}</h2>
-                <p className="gc-inc-sub">{subStatus}</p>
-                {isGroup && (
-                  <div className="gc-inc-chips">
-                    {(callState.participants || []).map((u) => (
-                      <span key={u} className="gc-inc-chip">{profiles[u]?.displayName || u}</span>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ) : isVideo && isActive ? (
+            {isVideo && isActive ? (
               remotePeers.length === 1 ? (
                 <div className="gc-solo-stage">
                   <VideoTile
@@ -1544,8 +1797,14 @@ export function GroupCallOverlay({
                         />
                         <div className="gc-ring r1" />
                         <div className="gc-ring r2" />
+                        <div className="gc-ring r3" />
                       </div>
-                      <p className="gc-calling-label">{subStatus}</p>
+                      <p className="gc-calling-label">{callTitle}</p>
+                      <span className="gc-ringing-pill">
+                        <span className="gc-ring-bell"><BellRingIcon /></span>
+                        <span>Ringing</span>
+                        <span className="gc-ringing-dots"><span /><span /><span /></span>
+                      </span>
                     </div>
                   ) : (
                     <>
@@ -1555,6 +1814,7 @@ export function GroupCallOverlay({
                           <span className="gc-audio-name">{profiles[peer]?.displayName || peer}</span>
                           {peerMedia[peer]?.muted && <span className="gc-audio-muted">Muted</span>}
                           {peerStatus[peer] === 'connecting' && <span className="gc-audio-ringing">Connecting…</span>}
+                          {peerStatus[peer] === 'reconnecting' && <span className="gc-audio-ringing">Trying relay…</span>}
                           {peerStatus[peer] === 'failed' && <span className="gc-audio-muted">Network blocked</span>}
                         </div>
                       ))}
@@ -1577,17 +1837,7 @@ export function GroupCallOverlay({
             )}
 
             <div className="gc-controls">
-              {isIncoming ? (
-                <>
-                  <button className="gc-ctrl reject" onClick={onReject} title="Decline">
-                    <PhoneOffIcon />
-                  </button>
-                  <button className="gc-ctrl accept" onClick={onAccept} title="Accept">
-                    <PhoneAcceptIcon />
-                  </button>
-                </>
-              ) : (
-                <>
+              <>
                   <button className={`gc-ctrl ${isMuted ? 'warn' : ''}`} onClick={onToggleMute} title={isMuted ? 'Unmute' : 'Mute'}>
                     <MicIcon muted={isMuted} />
                   </button>
@@ -1620,7 +1870,6 @@ export function GroupCallOverlay({
                     <PhoneOffIcon />
                   </button>
                 </>
-              )}
             </div>
           </div>
         </div>

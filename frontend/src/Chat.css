@@ -574,7 +574,7 @@
     transition: width .25s cubic-bezier(.4,0,.2,1), opacity .2s;
   }
   .chat-sidebar.open {
-    width: 220px !important;
+    width: min(82vw, 270px) !important;
     opacity: 1;
   }
 
@@ -591,15 +591,87 @@
   .emoji-picker { width: calc(100vw - 24px); }
   .emoji-picker-wrap { left: 0; right: 0; margin: 0 12px; }
 
-  /* Slightly smaller header call buttons, hide on tiny screens */
-  .hdr-call-btn { min-width: 34px; height: 34px; }
+  /* Mobile Header: ALWAYS keep Menu, peer/room name, Voice Call, Video Call, and ⋮ menu visible */
+  .chat-header {
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .chat-header-left {
+    flex: 1;
+    min-width: 0;
+    gap: 6px;
+  }
+  .chat-header-right {
+    flex-shrink: 0;
+    gap: 5px;
+  }
+  .room-info {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    gap: 4px;
+  }
+  .room-name {
+    min-width: 0;
+    max-width: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 14px;
+  }
+  .e2ee-pill {
+    padding: 2px 6px;
+    font-size: 10px;
+    margin-right: 0;
+    flex-shrink: 0;
+  }
+  .e2ee-pill-text { display: none; }
+  .hdr-desktop-only { display: none !important; }
+  .hdr-mobile-more-wrap { display: flex !important; }
 
-  /* Input area — comfortable touch size */
-  .tool-btn  { min-width: 40px; height: 40px; }
-  .send-btn  { min-width: 42px; height: 42px; }
+  /* Keep Voice & Video call buttons ALWAYS visible and crisp on mobile */
+  .hdr-call-btn {
+    display: flex !important;
+    min-width: 34px;
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+  }
+  .hdr-call-btn.voice {
+    color: var(--green);
+    background: rgba(107, 203, 119, 0.12);
+    border-color: rgba(107, 203, 119, 0.32);
+  }
+  .hdr-call-btn.video {
+    color: var(--accent);
+    background: rgba(0, 212, 255, 0.12);
+    border-color: rgba(0, 212, 255, 0.32);
+  }
 
-  /* Bigger text in input on mobile */
-  .chat-input { font-size: 16px; } /* 16px prevents iOS zoom on focus */
+  /* Compact mobile footer so input box gets generous width */
+  .chat-footer { padding: 7px 8px max(8px, env(safe-area-inset-bottom)); }
+  .input-row { gap: 5px; }
+  .input-tools-left { gap: 2px; }
+  .tool-btn {
+    min-width: 34px;
+    width: 34px;
+    height: 36px;
+    border-color: transparent;
+    border-radius: 8px;
+  }
+  .input-wrap { padding: 0 10px; border-radius: 20px; }
+  .chat-input {
+    font-size: 15px; /* readable & prevents aggressive mobile zoom */
+    padding: 8px 0;
+    line-height: 1.35;
+    white-space: normal;
+  }
+  .chat-input::placeholder {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .send-btn { min-width: 38px; width: 38px; height: 38px; border-radius: 50%; }
 
   /* Video call local preview smaller */
   .video-local { width: 80px; height: 60px; bottom: 76px; }
@@ -609,27 +681,23 @@
 
   /* Reduce message padding slightly */
   .chat-messages { padding: 12px 10px 6px; }
-
-  /* Room name shorter */
-  .room-name { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 
 /* ══════════════════════════════════════════
    SMALL PHONES  (≤ 380px)
    ══════════════════════════════════════════ */
 @media (max-width: 380px) {
-  .hdr-call-btn  { display: none; }   /* hide call buttons — use long-press menu instead */
   .online-badge  { display: none; }   /* save space */
-  .room-name     { max-width: 100px; }
-  .tool-btn      { min-width: 36px; height: 36px; }
+  .tool-btn      { min-width: 32px; width: 32px; height: 34px; }
   .msg-bubble-wrap { max-width: 88%; }
+  .chat-sidebar.open { width: min(86vw, 270px) !important; }
 }
 
 /* ══════════════════════════════════════════
    TABLET  (641px – 1024px)
    ══════════════════════════════════════════ */
 @media (min-width: 641px) and (max-width: 1024px) {
-  .chat-sidebar { width: 180px; }
+  .chat-sidebar { width: 215px; }
   .msg-bubble-wrap { max-width: 65%; }
 }
 
@@ -637,7 +705,7 @@
    DESKTOP  (≥ 1025px)
    ══════════════════════════════════════════ */
 @media (min-width: 1025px) {
-  .chat-sidebar   { width: 220px; }
+  .chat-sidebar   { width: 248px; }
   .msg-bubble-wrap { max-width: 58%; }
   .emoji-picker   { width: 340px; }
   .chat-messages  { padding: 20px 24px 10px; }
@@ -657,10 +725,54 @@
 /* ── Utility ── */
 * { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 
+/* Mobile header overflow ⋮ dropdown (hidden on desktop) */
+.hdr-mobile-more-wrap {
+  display: none;
+  position: relative;
+  flex-shrink: 0;
+}
+.hdr-more-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 185px;
+  background: #171d28;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  padding: 6px;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 120;
+  animation: mmPop 0.12s ease-out;
+}
+.hdr-more-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: #e8eaf0;
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 10px 12px;
+  border-radius: 9px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.hdr-more-item:hover,
+.hdr-more-item:active { background: rgba(255, 255, 255, 0.09); }
+.hdr-more-item.active { color: var(--accent); background: var(--accent-dim); }
+.hdr-more-item.admin { color: #c77dff; }
+.hdr-more-item.danger { color: #ff6b6b; }
+.hdr-more-sep { height: 1px; background: rgba(255, 255, 255, 0.09); margin: 4px 8px; }
+
 /* ══════════════════════════════════════════
    NEW FEATURES: E2EE, FRIENDS, FILTERS, ADMIN
    ══════════════════════════════════════════ */
-.chat-sidebar { width: 245px; }
+.chat-sidebar { width: 256px; }
 
 .sidebar-user-card {
   display: flex; align-items: center; gap: 10px;
@@ -672,22 +784,28 @@
 .sidebar-urole { font-size: 10px; color: var(--accent); }
 
 .sidebar-tabs {
-  display: grid; grid-template-columns: 1fr 1fr;
-  gap: 4px; padding: 8px 10px;
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 8px 8px;
   border-bottom: 1px solid var(--border);
 }
 .s-tab {
+  flex: 1;
+  min-width: 0;
   background: transparent; border: 1px solid transparent;
-  color: var(--text-muted); font-size: 12px; font-weight: 600;
-  padding: 6px 8px; border-radius: 8px; cursor: pointer;
-  display: flex; align-items: center; justify-content: center; gap: 5px;
+  color: var(--text-muted); font-size: 11.5px; font-weight: 600;
+  padding: 6px 4px; border-radius: 8px; cursor: pointer;
+  display: flex; align-items: center; justify-content: center; gap: 4px;
+  white-space: nowrap;
 }
 .s-tab.active {
   background: var(--accent-dim); color: var(--accent); border-color: var(--border-accent);
 }
 .s-badge {
   background: #ff6b6b; color: #fff; font-size: 10px;
-  padding: 1px 6px; border-radius: 10px; font-weight: 700;
+  padding: 1px 5px; border-radius: 10px; font-weight: 700;
+  flex-shrink: 0;
 }
 
 .sidebar-scroll { flex: 1; overflow-y: auto; padding-bottom: 14px; }

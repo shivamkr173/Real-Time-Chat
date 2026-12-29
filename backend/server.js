@@ -467,14 +467,28 @@ function requireAdmin(req, res, next) {
 // ─────────────────────────────────────────────
 const FRONTEND_BUILD = path.join(__dirname, '..', 'frontend', 'build');
 
+function parseTurnEnv() {
+  const clean = (v) => String(v || '').trim().replace(/^['"]|['"]$/g, '').trim();
+  const rawUrls = clean(process.env.TURN_URL);
+  const username = clean(process.env.TURN_USERNAME);
+  const credential = clean(process.env.TURN_PASSWORD);
+  const urls = rawUrls
+    ? [...new Set(rawUrls.split(/[\s,;]+/).map((u) => clean(u)).filter((u) => /^turns?:/i.test(u)))]
+    : [];
+  return { urls, username, credential, hasMeteredEndpoint: Boolean(clean(process.env.METERED_TURN_URL)) };
+}
+
 app.get('/health', (req, res) => {
+  const turnInfo = parseTurnEnv();
   res.status(200).json({
     ok: true,
     service: 'KRCC Chat Server',
     database: db.isMongoConnected() ? 'MongoDB Atlas' : 'Local JSON Fallback',
     emailConfigured: mailer.isMailConfigured(),
     mailProvider: mailer.getMailProvider(),
-    turnConfigured: Boolean(process.env.METERED_TURN_URL || process.env.TURN_URL),
+    turnConfigured: turnInfo.hasMeteredEndpoint || turnInfo.urls.length > 0,
+    turnUrlCount: turnInfo.urls.length,
+    turnHasCreds: Boolean(turnInfo.username && turnInfo.credential),
   });
 });
 
@@ -1188,46 +1202,79 @@ app.post('/api/auth/public-key', requireAuth, async (req, res) => {
 // Fast STUN defaults (replaces dead openrelay.metered.ca) + optional TURN via env vars
 let cachedIceServers = null;
 let cachedIceAt = 0;
-const ICE_CACHE_TTL_MS = 60 * 60 * 1000;
+let cachedHasTurn = false;
+const ICE_CACHE_TTL_MS = 15 * 60 * 1000;
+const ICE_EMPTY_CACHE_TTL_MS = 30 * 1000;
 
 const DEFAULT_STUN_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.relay.metered.ca:80' },
 ];
 
+function iceListHasTurn(list = []) {
+  return list.some((s) => {
+    const u = s?.urls;
+    if (Array.isArray(u)) return u.some((x) => /^turns?:/i.test(String(x || '').trim()));
+    return /^turns?:/i.test(String(u || '').trim());
+  });
+}
+
 app.get('/api/ice-servers', requireAuth, async (req, res) => {
-  if (cachedIceServers && Date.now() - cachedIceAt < ICE_CACHE_TTL_MS) {
-    return res.json({ iceServers: cachedIceServers, hasTurn: cachedIceServers.some((s) => String(s.urls).startsWith('turn')) });
+  const ttl = cachedHasTurn ? ICE_CACHE_TTL_MS : ICE_EMPTY_CACHE_TTL_MS;
+  if (cachedIceServers && Date.now() - cachedIceAt < ttl) {
+    return res.json({ iceServers: cachedIceServers, hasTurn: cachedHasTurn });
   }
   const servers = [...DEFAULT_STUN_SERVERS];
+  let fetchFailed = false;
   try {
-    if (process.env.METERED_TURN_URL) {
+    const turnInfo = parseTurnEnv();
+    if (turnInfo.hasMeteredEndpoint) {
+      const endpoint = String(process.env.METERED_TURN_URL || '').trim().replace(/^['"]|['"]$/g, '');
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 5000);
-      const resp = await fetch(process.env.METERED_TURN_URL, { signal: ctrl.signal });
+      const resp = await fetch(endpoint, { signal: ctrl.signal });
       clearTimeout(t);
       if (resp.ok) {
         const list = await resp.json();
         if (Array.isArray(list) && list.length) {
-          cachedIceServers = list;
+          const normalized = [...DEFAULT_STUN_SERVERS];
+          for (const item of list) {
+            if (!item?.urls) continue;
+            const entry = { urls: item.urls };
+            if (item.username) entry.username = item.username;
+            if (item.credential) entry.credential = item.credential;
+            normalized.push(entry);
+          }
+          const hasTurn = iceListHasTurn(normalized);
+          cachedIceServers = normalized;
+          cachedHasTurn = hasTurn;
           cachedIceAt = Date.now();
-          return res.json({ iceServers: list, hasTurn: list.some((s) => String(s.urls).startsWith('turn')) });
+          return res.json({ iceServers: normalized, hasTurn });
         }
       }
-    } else if (process.env.TURN_URL) {
-      const turnUrls = process.env.TURN_URL.split(',').map((u) => u.trim()).filter(Boolean);
-      const entry = { urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls };
-      if (process.env.TURN_USERNAME) entry.username = process.env.TURN_USERNAME;
-      if (process.env.TURN_PASSWORD) entry.credential = process.env.TURN_PASSWORD;
-      servers.push(entry);
+      fetchFailed = true;
+    } else if (turnInfo.urls.length > 0) {
+      // Emit one iceServer object per URL (best compatibility across Android Chrome & 5G carriers)
+      for (const u of turnInfo.urls) {
+        const entry = { urls: u };
+        if (turnInfo.username) entry.username = turnInfo.username;
+        if (turnInfo.credential) entry.credential = turnInfo.credential;
+        servers.push(entry);
+      }
     }
   } catch (err) {
+    fetchFailed = true;
     console.warn('ICE/TURN fetch warning:', err.message);
   }
-  cachedIceServers = servers;
-  cachedIceAt = Date.now();
-  res.json({ iceServers: servers, hasTurn: servers.some((s) => String(s.urls).startsWith('turn')) });
+  const hasTurn = iceListHasTurn(servers);
+  if (!fetchFailed || hasTurn) {
+    cachedIceServers = servers;
+    cachedHasTurn = hasTurn;
+    cachedIceAt = Date.now();
+  }
+  res.json({ iceServers: servers, hasTurn });
 });
 
 app.get('/api/rooms', requireAuth, async (req, res) => {

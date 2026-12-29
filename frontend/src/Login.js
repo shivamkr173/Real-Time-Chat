@@ -249,14 +249,6 @@ export default function Login({ onLogin }) {
     if (mode === 'reset') handleResetPassword();
   };
 
-  const fillAdminDemo = () => {
-    setMode('login');
-    setIdentifier('admin');
-    setPassword('admin123');
-    setError('');
-    setInfo('');
-  };
-
   return (
     <div className="login-page">
       <div className="orb orb-1" />
@@ -334,14 +326,9 @@ export default function Login({ onLogin }) {
               <div className="field-group">
                 <div className="label-row">
                   <label className="field-label">Password</label>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button type="button" className="link-mini-btn" onClick={() => { setMode('forgot'); setPendingEmail(identifier.includes('@') ? identifier : ''); setError(''); setInfo(''); }}>
-                      Forgot?
-                    </button>
-                    <button type="button" className="demo-admin-btn" onClick={fillAdminDemo} title="admin / admin123">
-                      Admin
-                    </button>
-                  </div>
+                  <button type="button" className="link-mini-btn" onClick={() => { setMode('forgot'); setPendingEmail(identifier.includes('@') ? identifier : ''); setError(''); setInfo(''); }}>
+                    Forgot password?
+                  </button>
                 </div>
                 <div className="pass-wrap">
                   <input

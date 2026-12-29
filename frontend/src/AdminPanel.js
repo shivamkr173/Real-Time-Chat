@@ -361,6 +361,7 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                           <td>
                             <span className={`status-dot ${u.online ? 'on' : 'off'}`} />
                             {u.online ? 'Online' : 'Offline'}
+                            <div className="muted-txt" style={{ fontSize: 10 }}>🖥️ {u.sessionCount || 0} sessions</div>
                           </td>
                           <td>
                             <span className={`role-tag ${u.role}`}>{u.role}</span>
@@ -388,6 +389,23 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                                   }}
                                 >
                                   {u.emailVerified === false ? 'Verify' : 'Unverify'}
+                                </button>
+                                <button
+                                  className="tbl-btn"
+                                  onClick={async () => {
+                                    try {
+                                      const r = await apiFetch(`/api/admin/users/${encodeURIComponent(u.username)}/revoke-sessions`, {
+                                        method: 'POST',
+                                        token,
+                                      });
+                                      showToast(`Revoked ${r.revokedCount || 0} sessions for ${u.username}`);
+                                      loadOverview();
+                                    } catch (err) {
+                                      setError(err.message);
+                                    }
+                                  }}
+                                >
+                                  Logout Sessions
                                 </button>
                                 <button
                                   className="tbl-btn"

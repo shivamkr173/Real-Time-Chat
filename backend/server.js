@@ -201,6 +201,64 @@ function sanitize(user, opts) {
   return store.sanitizeUser(user, opts);
 }
 
+// Cooldown maps (in-memory) to avoid spamming emails on rapid messages or DB writes on every request
+const lastDmEmailAt = new Map();       // `${sender}->${recipient}` -> timestamp
+const lastSessionTouchAt = new Map();  // sid -> timestamp
+const DM_EMAIL_COOLDOWN_MS = 5 * 60 * 1000;
+const RESET_LINK_TTL_MS = 30 * 60 * 1000;
+
+function getAppBaseUrl(req) {
+  if (process.env.APP_BASE_URL) return process.env.APP_BASE_URL.replace(/\/$/, '');
+  if (process.env.RENDER_EXTERNAL_URL) return process.env.RENDER_EXTERNAL_URL.replace(/\/$/, '');
+  const origin = req?.headers?.origin;
+  if (origin && /^https?:\/\//i.test(origin)) return origin.replace(/\/$/, '');
+  const proto = req?.headers?.['x-forwarded-proto'] || req?.protocol || 'https';
+  const host = req?.headers?.['x-forwarded-host'] || req?.headers?.host || '';
+  if (host) return `${proto}://${host}`.replace(/\/$/, '');
+  return '';
+}
+
+function canSendPrefEmail(user, prefKey) {
+  if (!user || !mailer.isMailConfigured() || !mailer.isRealRecipientEmail(user.email)) return false;
+  if (prefKey === 'security') return true;
+  const prefs = user.emailPrefs || {};
+  return prefs[prefKey] !== false;
+}
+
+function kickSocketsBySessionIds(username, sids, reason) {
+  const sidSet = new Set(sids || []);
+  const set = userSockets.get(username);
+  if (!set || !sidSet.size) return;
+  for (const ws of [...set]) {
+    const c = clients.get(ws);
+    if (c && c.sid && sidSet.has(c.sid)) {
+      sendTo(ws, { type: 'FORCE_LOGOUT', reason: reason || 'This session was logged out.' });
+      leaveRoom(ws);
+      ws.close();
+    }
+  }
+}
+
+async function issueSessionToken(user, req) {
+  const sid = `sid-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const device = store.parseUserAgent(req?.headers?.['user-agent'] || '');
+  const ip = store.extractIp(req);
+  await db.createSession({ sid, username: user.username, device, ip });
+  const token = store.signToken({ username: user.username, role: user.role, sid });
+  return { token, sid };
+}
+
+async function createResetLinkForUser(user, req) {
+  const rawToken = store.generateResetToken();
+  await db.updateUser(user.username, {
+    resetTokenHash: store.hashOtp(rawToken),
+    resetTokenExpiry: Date.now() + RESET_LINK_TTL_MS,
+  });
+  const baseUrl = getAppBaseUrl(req);
+  if (!baseUrl) return null;
+  return `${baseUrl}/?resetToken=${encodeURIComponent(rawToken)}&email=${encodeURIComponent(user.email)}`;
+}
+
 // ─────────────────────────────────────────────
 // Auth Middleware
 // ─────────────────────────────────────────────
@@ -210,6 +268,17 @@ async function requireAuth(req, res, next) {
   const decoded = store.verifyToken(token);
   if (!decoded || !decoded.username) {
     return res.status(401).json({ error: 'Unauthorized: please log in.' });
+  }
+  if (decoded.sid) {
+    const sess = await db.getSession(decoded.sid);
+    if (!sess || sess.revoked) {
+      return res.status(401).json({ error: 'Session expired or logged out. Please sign in again.' });
+    }
+    const lastT = lastSessionTouchAt.get(decoded.sid) || 0;
+    if (Date.now() - lastT > 60_000) {
+      lastSessionTouchAt.set(decoded.sid, Date.now());
+      db.touchSession(decoded.sid).catch(() => {});
+    }
   }
   const user = await db.findUser(decoded.username);
   if (!user) {
@@ -222,6 +291,7 @@ async function requireAuth(req, res, next) {
     return res.status(403).json({ error: 'Please verify your Gmail address before accessing KRCC Chat.' });
   }
   req.user = user;
+  req.sid = decoded.sid || null;
   next();
 }
 
@@ -402,7 +472,7 @@ app.post('/api/auth/verify-email', async (req, res) => {
       return res.status(403).json({ error: 'Account is banned by admin.' });
     }
     if (user.emailVerified) {
-      const token = store.signToken({ username: user.username, role: user.role });
+      const { token } = await issueSessionToken(user, req);
       const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
         buildFriendsDetailed(user),
         db.listRooms(),
@@ -438,7 +508,7 @@ app.post('/api/auth/verify-email', async (req, res) => {
       db.listRooms(),
       db.getBlockedWords(),
     ]);
-    const token = store.signToken({ username: updatedUser.username, role: updatedUser.role });
+    const { token } = await issueSessionToken(updatedUser, req);
 
     res.json({
       token,
@@ -520,7 +590,7 @@ app.post('/api/auth/login', async (req, res) => {
       db.getBlockedWords(),
     ]);
 
-    const token = store.signToken({ username: updatedUser.username, role: updatedUser.role });
+    const { token } = await issueSessionToken(updatedUser, req);
     res.json({
       token,
       user: { ...sanitize(updatedUser), friendsDetailed },
@@ -566,10 +636,10 @@ app.post('/api/auth/forgot-password', async (req, res) => {
 
 app.post('/api/auth/reset-password', async (req, res) => {
   try {
-    const { email, otp, newPassword, confirmPassword } = req.body || {};
+    const { email, otp, resetToken, newPassword, confirmPassword } = req.body || {};
     const cleanEmail = (email || '').trim().toLowerCase();
-    if (!cleanEmail || !otp || !newPassword) {
-      return res.status(400).json({ error: 'Email, OTP, and new password are required.' });
+    if (!cleanEmail || (!otp && !resetToken) || !newPassword) {
+      return res.status(400).json({ error: 'Email, OTP or reset link token, and new password are required.' });
     }
     if (newPassword.length < 6) {
       return res.status(400).json({ error: 'New password must be at least 6 characters.' });
@@ -582,11 +652,26 @@ app.post('/api/auth/reset-password', async (req, res) => {
     if (!user) {
       return res.status(404).json({ error: 'Account not found.' });
     }
-    if (!user.resetOtpHash || !user.resetOtpExpiry || Date.now() > user.resetOtpExpiry) {
-      return res.status(400).json({ error: 'Reset OTP has expired. Request a new one.' });
-    }
-    if (!store.verifyOtpHash(otp, user.resetOtpHash)) {
-      return res.status(400).json({ error: 'Invalid OTP code.' });
+
+    let valid = false;
+    if (resetToken) {
+      valid = Boolean(
+        user.resetTokenHash &&
+        user.resetTokenExpiry &&
+        Date.now() <= user.resetTokenExpiry &&
+        store.verifyOtpHash(resetToken, user.resetTokenHash)
+      );
+      if (!valid) {
+        return res.status(400).json({ error: 'This password reset link is invalid or expired.' });
+      }
+    } else {
+      if (!user.resetOtpHash || !user.resetOtpExpiry || Date.now() > user.resetOtpExpiry) {
+        return res.status(400).json({ error: 'Reset OTP has expired. Request a new one.' });
+      }
+      if (!store.verifyOtpHash(otp, user.resetOtpHash)) {
+        return res.status(400).json({ error: 'Invalid OTP code.' });
+      }
+      valid = true;
     }
 
     const { salt, hash } = store.hashPassword(newPassword);
@@ -595,20 +680,25 @@ app.post('/api/auth/reset-password', async (req, res) => {
       salt,
       resetOtpHash: null,
       resetOtpExpiry: null,
+      resetTokenHash: null,
+      resetTokenExpiry: null,
     });
-    await db.addAuditLog('PASSWORD_RESET', user.username, user.email, 'Password reset via Gmail OTP');
-    const canAlert = mailer.isMailConfigured() && mailer.isRealRecipientEmail(user.email);
+    const revokedSids = await db.revokeAllUserSessions(user.username);
+    kickSocketsBySessionIds(user.username, revokedSids, 'Your password was reset. Please sign in again.');
+    await db.addAuditLog('PASSWORD_RESET', user.username, user.email, resetToken ? 'Password reset via email link' : 'Password reset via Gmail OTP');
+
+    const canAlert = canSendPrefEmail(user, 'security');
     if (canAlert) {
-      mailer.sendPasswordChangedAlert(user.email, user.name, user.username).catch((e) => {
-        console.error('Background reset alert email failed:', e.message);
-      });
+      createResetLinkForUser(user, req).then((resetUrl) => {
+        return mailer.sendPasswordChangedAlert(user.email, user.name, user.username, resetUrl);
+      }).catch((e) => console.error('Background reset alert email failed:', e.message));
     }
     res.json({
       ok: true,
       emailAlertSent: canAlert,
       message: canAlert
-        ? `Password reset successful! Security alert is being sent to ${user.email}.`
-        : 'Password reset successful! You can now log in.',
+        ? `Password reset successful! Security alert with reset link sent to ${user.email}. All old sessions logged out.`
+        : 'Password reset successful! All old sessions logged out. You can now sign in.',
     });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Password reset failed.' });
@@ -635,29 +725,83 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
 
     const { salt, hash } = store.hashPassword(newPassword);
     await db.updateUser(user.username, { passwordHash: hash, salt });
-    await db.addAuditLog('PASSWORD_CHANGE', user.username, user.email || user.username, 'User changed password');
+    // Revoke all other devices for security
+    const revokedSids = await db.revokeOtherSessions(user.username, req.sid || '__none__');
+    kickSocketsBySessionIds(user.username, revokedSids, 'Your password was changed on another device.');
+    await db.addAuditLog('PASSWORD_CHANGE', user.username, user.email || user.username, 'User changed password (other sessions revoked)');
 
     const targetEmail = (user.email || '').trim().toLowerCase();
-    const canAlert = mailer.isMailConfigured() && mailer.isRealRecipientEmail(targetEmail);
+    const canAlert = canSendPrefEmail(user, 'security');
     if (canAlert) {
-      // Send alert strictly to this registered user's email without blocking the response
-      mailer.sendPasswordChangedAlert(targetEmail, user.name, user.username).catch((e) => {
-        console.error('Background password alert email failed:', e.message);
-      });
+      // Generate a one-time "If not you, click here to reset" link and send strictly to registered user's Gmail
+      createResetLinkForUser(user, req).then((resetUrl) => {
+        return mailer.sendPasswordChangedAlert(targetEmail, user.name, user.username, resetUrl);
+      }).catch((e) => console.error('Background password alert email failed:', e.message));
     }
 
     res.json({
       ok: true,
       emailAlertSent: canAlert,
+      revokedSessions: revokedSids.length,
       message: canAlert
-        ? `Password updated! A security alert email is being sent to ${targetEmail}.`
+        ? `Password updated! Alert email with "If not you, reset password" link is being sent to ${targetEmail}.`
         : mailer.isRealRecipientEmail(targetEmail)
           ? 'Password updated! (Email server not configured for alerts.)'
-          : 'Password updated! (No real Gmail is linked to this account, so no alert email was sent.)',
+          : 'Password updated! (No real Gmail is linked to this account.)',
     });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Password change failed.' });
   }
+});
+
+app.post('/api/auth/logout', requireAuth, async (req, res) => {
+  if (req.sid) {
+    await db.revokeSession(req.sid, req.user.username);
+    kickSocketsBySessionIds(req.user.username, [req.sid], 'Logged out.');
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/sessions', requireAuth, async (req, res) => {
+  const sessions = await db.listUserSessions(req.user.username);
+  res.json({
+    sessions: sessions.map((s) => ({
+      sid: s.sid,
+      device: s.device,
+      ip: s.ip,
+      createdAt: s.createdAt,
+      lastActiveAt: s.lastActiveAt,
+      isCurrent: Boolean(req.sid && s.sid === req.sid),
+    })),
+  });
+});
+
+app.delete('/api/auth/sessions/:sid', requireAuth, async (req, res) => {
+  const sid = req.params.sid;
+  const revoked = await db.revokeSession(sid, req.user.username);
+  if (!revoked) return res.status(404).json({ error: 'Session not found.' });
+  kickSocketsBySessionIds(req.user.username, [sid], 'This session was logged out from your account settings.');
+  await db.addAuditLog('SESSION_REVOKE', req.user.username, sid, `Logged out device ${revoked.device}`);
+  res.json({ ok: true, wasCurrent: sid === req.sid });
+});
+
+app.post('/api/auth/sessions/revoke-others', requireAuth, async (req, res) => {
+  const revokedSids = await db.revokeOtherSessions(req.user.username, req.sid || '__none__');
+  kickSocketsBySessionIds(req.user.username, revokedSids, 'All other sessions were logged out.');
+  await db.addAuditLog('SESSION_REVOKE_OTHERS', req.user.username, req.user.username, `Logged out ${revokedSids.length} other devices`);
+  res.json({ ok: true, revokedCount: revokedSids.length });
+});
+
+app.put('/api/auth/email-prefs', requireAuth, async (req, res) => {
+  const cur = req.user.emailPrefs || { security: true, friends: true, messages: true, profile: true };
+  const next = {
+    security: true, // Always keep security alerts enabled
+    friends: req.body?.friends !== undefined ? Boolean(req.body.friends) : cur.friends !== false,
+    messages: req.body?.messages !== undefined ? Boolean(req.body.messages) : cur.messages !== false,
+    profile: req.body?.profile !== undefined ? Boolean(req.body.profile) : cur.profile !== false,
+  };
+  const updated = await db.updateUser(req.user.username, { emailPrefs: next });
+  res.json({ ok: true, emailPrefs: sanitize(updated).emailPrefs });
 });
 
 app.get('/api/auth/me', requireAuth, async (req, res) => {
@@ -676,17 +820,39 @@ app.get('/api/auth/me', requireAuth, async (req, res) => {
 app.put('/api/auth/profile', requireAuth, async (req, res) => {
   const { name, bio, statusText, gender, dob, avatarUrl } = req.body || {};
   const patch = {};
-  if (typeof name === 'string' && name.trim().length >= 2) patch.name = name.trim().slice(0, 50);
-  if (typeof bio === 'string') patch.bio = bio.slice(0, 300);
-  if (typeof statusText === 'string') patch.statusText = statusText.slice(0, 40) || 'Available';
-  if (gender && ALLOWED_GENDERS.includes(gender)) patch.gender = gender;
-  if (typeof dob === 'string' && (!dob || /^\d{4}-\d{2}-\d{2}$/.test(dob))) patch.dob = dob;
-  if (avatarUrl === null || (typeof avatarUrl === 'string' && avatarUrl.length < 2_500_000)) {
+  const changed = [];
+  if (typeof name === 'string' && name.trim().length >= 2 && name.trim() !== req.user.name) {
+    patch.name = name.trim().slice(0, 50);
+    changed.push('Full Name');
+  }
+  if (typeof bio === 'string' && bio !== (req.user.bio || '')) {
+    patch.bio = bio.slice(0, 300);
+    changed.push('Bio');
+  }
+  if (typeof statusText === 'string' && (statusText.slice(0, 40) || 'Available') !== (req.user.statusText || 'Available')) {
+    patch.statusText = statusText.slice(0, 40) || 'Available';
+    changed.push('Status');
+  }
+  if (gender && ALLOWED_GENDERS.includes(gender) && gender !== req.user.gender) {
+    patch.gender = gender;
+    changed.push('Gender');
+  }
+  if (typeof dob === 'string' && (!dob || /^\d{4}-\d{2}-\d{2}$/.test(dob)) && dob !== (req.user.dob || '')) {
+    patch.dob = dob;
+    changed.push('Date of Birth');
+  }
+  if (avatarUrl !== undefined && avatarUrl !== req.user.avatarUrl && (avatarUrl === null || (typeof avatarUrl === 'string' && avatarUrl.length < 2_500_000))) {
     patch.avatarUrl = avatarUrl;
+    changed.push('Avatar');
   }
 
-  const updated = await db.updateUser(req.user.username, patch);
-  await db.addAuditLog('PROFILE_UPDATE', req.user.username, req.user.username, 'Updated profile details');
+  const updated = Object.keys(patch).length ? await db.updateUser(req.user.username, patch) : req.user;
+  await db.addAuditLog('PROFILE_UPDATE', req.user.username, req.user.username, `Updated: ${changed.join(', ') || 'none'}`);
+
+  if (changed.length && canSendPrefEmail(req.user, 'profile')) {
+    mailer.sendProfileUpdatedEmail(req.user.email, updated.name, req.user.username, changed, getAppBaseUrl(req))
+      .catch((e) => console.error('Profile email failed:', e.message));
+  }
   res.json({ ok: true, user: sanitize(updated) });
 });
 
@@ -884,13 +1050,14 @@ app.delete('/api/posts/:id', requireAuth, async (req, res) => {
 // Admin Panel REST APIs
 // ─────────────────────────────────────────────
 app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
-  const [allUsersRaw, roomsList, blockedWords, auditLogs, counts, roomCountsMap] = await Promise.all([
+  const [allUsersRaw, roomsList, blockedWords, auditLogs, counts, roomCountsMap, sessionCountsMap] = await Promise.all([
     db.listUsers(),
     db.listRooms(),
     db.getBlockedWords(),
     db.getAuditLogs(100),
     db.getMessageCounts(),
     db.getRoomMessageCountsMap(),
+    db.getActiveSessionCountsMap(),
   ]);
 
   const onlineUsers = getOnlineUsernames();
@@ -898,6 +1065,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
     ...sanitize(u, { includeEmail: true }),
     online: isUserOnline(u.username),
     friendCount: (u.friends || []).length,
+    sessionCount: sessionCountsMap[u.username] || 0,
   }));
 
   const roomStats = roomsList.map((r) => ({
@@ -909,6 +1077,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
   res.json({
     database: db.isMongoConnected() ? 'MongoDB Atlas' : 'Local JSON Fallback',
     emailConfigured: mailer.isMailConfigured(),
+    mailProvider: mailer.getMailProvider(),
     stats: {
       totalUsers: allUsers.length,
       verifiedUsers: allUsers.filter((u) => u.emailVerified !== false).length,
@@ -927,6 +1096,14 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
   });
 });
 
+app.post('/api/admin/users/:username/revoke-sessions', requireAuth, requireAdmin, async (req, res) => {
+  const targetName = req.params.username;
+  const revokedSids = await db.revokeAllUserSessions(targetName);
+  kickSocketsBySessionIds(targetName, revokedSids, 'All your sessions were revoked by an administrator.');
+  await db.addAuditLog('ADMIN_REVOKE_SESSIONS', req.user.username, targetName, `Revoked ${revokedSids.length} active sessions`);
+  res.json({ ok: true, revokedCount: revokedSids.length });
+});
+
 app.post('/api/admin/users/:username/verify', requireAuth, requireAdmin, async (req, res) => {
   const target = await db.findUser(req.params.username);
   if (!target) return res.status(404).json({ error: 'User not found.' });
@@ -937,6 +1114,16 @@ app.post('/api/admin/users/:username/verify', requireAuth, requireAdmin, async (
     verificationOtpExpiry: null,
   });
   await db.addAuditLog('ADMIN_VERIFY_USER', req.user.username, target.username, `Set emailVerified=${verified}`);
+  if (canSendPrefEmail(target, 'security')) {
+    mailer.sendAccountStatusEmail(
+      target.email,
+      target.name,
+      target.username,
+      verified ? 'Account Verified' : 'Account Unverified',
+      verified ? 'An administrator has verified your KRCC Chat account.' : 'Your KRCC Chat account verification was removed by an administrator.',
+      getAppBaseUrl(req)
+    ).catch(() => {});
+  }
   res.json({ ok: true, user: sanitize(updated) });
 });
 
@@ -950,7 +1137,19 @@ app.post('/api/admin/users/:username/ban', requireAuth, requireAdmin, async (req
   const updated = await db.updateUser(target.username, { banned });
   await db.addAuditLog(banned ? 'USER_BAN' : 'USER_UNBAN', req.user.username, target.username, `${banned ? 'Banned' : 'Unbanned'} by admin`);
 
+  if (canSendPrefEmail(target, 'security')) {
+    mailer.sendAccountStatusEmail(
+      target.email,
+      target.name,
+      target.username,
+      banned ? 'Account Banned' : 'Account Restored',
+      banned ? 'Your KRCC Chat account has been banned by an administrator.' : 'Your KRCC Chat account has been unbanned and restored.',
+      getAppBaseUrl(req)
+    ).catch(() => {});
+  }
+
   if (banned) {
+    await db.revokeAllUserSessions(target.username);
     const sockets = userSockets.get(target.username);
     if (sockets) {
       for (const ws of [...sockets]) {
@@ -1112,6 +1311,13 @@ wss.on('connection', (ws) => {
           sendTo(ws, { type: 'AUTH_ERROR', error: 'Invalid or expired session token.' });
           return;
         }
+        if (decoded.sid) {
+          const sess = await db.getSession(decoded.sid);
+          if (!sess || sess.revoked) {
+            sendTo(ws, { type: 'FORCE_LOGOUT', reason: 'Your session was logged out.' });
+            return;
+          }
+        }
         const user = await db.findUser(decoded.username);
         if (!user || user.banned) {
           sendTo(ws, { type: 'FORCE_LOGOUT', reason: user?.banned ? 'Account banned.' : 'User not found.' });
@@ -1127,7 +1333,7 @@ wss.on('connection', (ws) => {
         }
 
         const wasOnline = isUserOnline(user.username);
-        clients.set(ws, { username: user.username, role: user.role, room: client.room || null });
+        clients.set(ws, { username: user.username, role: user.role, sid: decoded.sid || null, room: client.room || null });
         if (!userSockets.has(user.username)) userSockets.set(user.username, new Set());
         userSockets.get(user.username).add(ws);
 
@@ -1140,6 +1346,10 @@ wss.on('connection', (ws) => {
       }
 
       case 'LOGOUT': {
+        const c = clients.get(ws);
+        if (c && c.sid) {
+          await db.revokeSession(c.sid, c.username);
+        }
         leaveRoom(ws);
         await detachSocketUser(ws);
         clients.delete(ws);
@@ -1272,6 +1482,16 @@ wss.on('connection', (ws) => {
             }
           }
         }
+        // Email notification (cooldown: max 1 email per 5 min per sender->recipient, never includes plaintext)
+        if (canSendPrefEmail(recipientUser, 'messages')) {
+          const cdKey = `${c.username}->${recipientUser.username}`;
+          const lastAt = lastDmEmailAt.get(cdKey) || 0;
+          if (Date.now() - lastAt > DM_EMAIL_COOLDOWN_MS) {
+            lastDmEmailAt.set(cdKey, Date.now());
+            mailer.sendNewMessageEmail(recipientUser.email, recipientUser.name, c.username, getAppBaseUrl())
+              .catch((e) => console.error('DM email failed:', e.message));
+          }
+        }
         break;
       }
 
@@ -1306,6 +1526,9 @@ wss.on('connection', (ws) => {
           ]);
           await syncUserFriendState(me.username);
           await syncUserFriendState(target.username);
+          if (canSendPrefEmail(target, 'friends')) {
+            mailer.sendFriendAcceptedEmail(target.email, target.name, me.username, getAppBaseUrl()).catch(() => {});
+          }
           return;
         }
 
@@ -1321,6 +1544,10 @@ wss.on('connection', (ws) => {
         await syncUserFriendState(me.username);
         await syncUserFriendState(target.username);
         sendToUsername(target.username, { type: 'FRIEND_NOTIFICATION', from: me.username, action: 'request' });
+        if (canSendPrefEmail(target, 'friends')) {
+          mailer.sendFriendRequestEmail(target.email, target.name, me.username, getAppBaseUrl())
+            .catch((e) => console.error('Friend request email failed:', e.message));
+        }
         break;
       }
 
@@ -1344,6 +1571,10 @@ wss.on('connection', (ws) => {
         await syncUserFriendState(me.username);
         await syncUserFriendState(target.username);
         sendToUsername(target.username, { type: 'FRIEND_NOTIFICATION', from: me.username, action: 'accepted' });
+        if (canSendPrefEmail(target, 'friends')) {
+          mailer.sendFriendAcceptedEmail(target.email, target.name, me.username, getAppBaseUrl())
+            .catch((e) => console.error('Friend accepted email failed:', e.message));
+        }
         break;
       }
 

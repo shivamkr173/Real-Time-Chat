@@ -24,8 +24,9 @@ export default function Login({ onLogin }) {
   const [gender, setGender] = useState('Male');
   const [confirmPassword, setConfirmPassword] = useState('');
 
-  // Verify / Reset OTP fields
+  // Verify / Reset OTP or Reset Link Token fields
   const [pendingEmail, setPendingEmail] = useState('');
+  const [resetToken, setResetToken] = useState('');
   const [otp, setOtp] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
@@ -45,6 +46,19 @@ export default function Login({ onLogin }) {
     const off1 = socket.on('_connected', () => setConnected(true));
     const off2 = socket.on('_disconnected', () => setConnected(false));
     return () => { off1(); off2(); };
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tok = params.get('resetToken');
+    const mail = params.get('email');
+    if (tok && mail) {
+      setResetToken(tok);
+      setPendingEmail(mail);
+      setMode('reset');
+      setInfo(`Verified reset link opened for ${mail}. Set your new password below.`);
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
   }, []);
 
   const activeRoom = useCustom ? customRoom.trim() : room;
@@ -212,7 +226,7 @@ export default function Login({ onLogin }) {
   };
 
   const handleResetPassword = async () => {
-    if (!otp.trim()) return setError('Enter the 6-digit OTP.');
+    if (!resetToken && !otp.trim()) return setError('Enter the 6-digit OTP.');
     if (!newPassword || newPassword.length < 6) return setError('New password must be at least 6 characters.');
     if (newPassword !== confirmNewPassword) return setError('Passwords do not match.');
 
@@ -224,11 +238,12 @@ export default function Login({ onLogin }) {
         method: 'POST',
         body: {
           email: pendingEmail,
-          otp: otp.trim(),
+          ...(resetToken ? { resetToken } : { otp: otp.trim() }),
           newPassword,
           confirmPassword: confirmNewPassword,
         },
       });
+      setResetToken('');
       setMode('login');
       setIdentifier(pendingEmail);
       setPassword('');
@@ -535,18 +550,20 @@ export default function Login({ onLogin }) {
 
           {mode === 'reset' && (
             <>
-              <div className="field-group">
-                <label className="field-label">6-Digit Reset OTP</label>
-                <input
-                  className="field-input otp-input"
-                  type="text"
-                  maxLength={6}
-                  placeholder="••••••"
-                  value={otp}
-                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
-                  autoFocus
-                />
-              </div>
+              {!resetToken && (
+                <div className="field-group">
+                  <label className="field-label">6-Digit Reset OTP</label>
+                  <input
+                    className="field-input otp-input"
+                    type="text"
+                    maxLength={6}
+                    placeholder="••••••"
+                    value={otp}
+                    onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+                    autoFocus
+                  />
+                </div>
+              )}
               <div className="field-row-2">
                 <div className="field-group">
                   <label className="field-label">New Password</label>

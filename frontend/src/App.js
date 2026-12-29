@@ -23,6 +23,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('resetToken')) {
+      setBooting(false);
+      return;
+    }
     const savedToken = sessionStorage.getItem('krcc_token');
     const savedRoom = sessionStorage.getItem('krcc_room') || 'general';
     if (!savedToken) {
@@ -60,6 +65,10 @@ export default function App() {
   }, [connectSocketSession]);
 
   const handleLogout = useCallback(() => {
+    const savedToken = sessionStorage.getItem('krcc_token');
+    if (savedToken) {
+      apiFetch('/api/auth/logout', { method: 'POST', token: savedToken }).catch(() => {});
+    }
     socket.clearRejoinPayloads();
     socket.send({ type: 'LOGOUT' });
     sessionStorage.removeItem('krcc_token');

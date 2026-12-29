@@ -14,6 +14,12 @@ const userSchema = new mongoose.Schema({
   verificationOtpExpiry: { type: Number, default: null },
   resetOtpHash: { type: String, default: null },
   resetOtpExpiry: { type: Number, default: null },
+  resetTokenHash: { type: String, default: null },
+  resetTokenExpiry: { type: Number, default: null },
+  emailPrefs: {
+    type: mongoose.Schema.Types.Mixed,
+    default: () => ({ security: true, friends: true, messages: true, profile: true }),
+  },
   passwordHash: { type: String, required: true },
   salt: { type: String, required: true },
   role: { type: String, enum: ['user', 'admin'], default: 'user' },
@@ -27,6 +33,16 @@ const userSchema = new mongoose.Schema({
   outgoingRequests: { type: [String], default: [] },
   createdAt: { type: Number, default: () => Date.now() },
   lastSeen: { type: Number, default: () => Date.now() },
+});
+
+const sessionSchema = new mongoose.Schema({
+  sid: { type: String, required: true, unique: true, index: true },
+  username: { type: String, required: true, index: true },
+  device: { type: String, default: 'Browser' },
+  ip: { type: String, default: 'unknown' },
+  createdAt: { type: Number, default: () => Date.now() },
+  lastActiveAt: { type: Number, default: () => Date.now() },
+  revoked: { type: Boolean, default: false, index: true },
 });
 
 const roomSchema = new mongoose.Schema({
@@ -99,6 +115,7 @@ const auditLogSchema = new mongoose.Schema({
 });
 
 const UserModel = mongoose.model('User', userSchema);
+const SessionModel = mongoose.model('Session', sessionSchema);
 const RoomModel = mongoose.model('Room', roomSchema);
 const RoomMessageModel = mongoose.model('RoomMessage', roomMessageSchema);
 const DmMessageModel = mongoose.model('DmMessage', dmMessageSchema);
@@ -491,6 +508,111 @@ async function getRoomMessageCountsMap() {
   return map;
 }
 
+// ─── Sessions Management ───
+async function createSession({ sid, username, device, ip }) {
+  const doc = {
+    sid,
+    username,
+    device: device || 'Browser',
+    ip: ip || 'unknown',
+    createdAt: Date.now(),
+    lastActiveAt: Date.now(),
+    revoked: false,
+  };
+  if (mongoConnected) {
+    await SessionModel.create(doc);
+    return doc;
+  }
+  const db = store.getDb();
+  if (!db.sessions) db.sessions = [];
+  db.sessions.unshift(doc);
+  store.saveDb();
+  return doc;
+}
+
+async function getSession(sid) {
+  if (!sid) return null;
+  if (mongoConnected) {
+    return SessionModel.findOne({ sid }).lean();
+  }
+  const db = store.getDb();
+  return (db.sessions || []).find((s) => s.sid === sid) || null;
+}
+
+async function listUserSessions(username) {
+  if (mongoConnected) {
+    return SessionModel.find({ username, revoked: false }).sort({ lastActiveAt: -1 }).lean();
+  }
+  const db = store.getDb();
+  return (db.sessions || [])
+    .filter((s) => s.username === username && !s.revoked)
+    .sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+}
+
+async function touchSession(sid) {
+  if (!sid) return;
+  const now = Date.now();
+  if (mongoConnected) {
+    await SessionModel.updateOne({ sid, revoked: false }, { $set: { lastActiveAt: now } });
+    return;
+  }
+  const db = store.getDb();
+  const s = (db.sessions || []).find((x) => x.sid === sid && !x.revoked);
+  if (s) { s.lastActiveAt = now; store.saveDb(); }
+}
+
+async function revokeSession(sid, username) {
+  if (mongoConnected) {
+    const query = username ? { sid, username } : { sid };
+    const res = await SessionModel.findOneAndUpdate(query, { $set: { revoked: true } }, { returnDocument: 'after' }).lean();
+    return res;
+  }
+  const db = store.getDb();
+  const s = (db.sessions || []).find((x) => x.sid === sid && (!username || x.username === username));
+  if (s) { s.revoked = true; store.saveDb(); return s; }
+  return null;
+}
+
+async function revokeOtherSessions(username, keepSid) {
+  if (mongoConnected) {
+    const others = await SessionModel.find({ username, revoked: false, sid: { $ne: keepSid } }).lean();
+    await SessionModel.updateMany({ username, sid: { $ne: keepSid } }, { $set: { revoked: true } });
+    return others.map((s) => s.sid);
+  }
+  const db = store.getDb();
+  const revoked = [];
+  for (const s of db.sessions || []) {
+    if (s.username === username && !s.revoked && s.sid !== keepSid) {
+      s.revoked = true;
+      revoked.push(s.sid);
+    }
+  }
+  store.saveDb();
+  return revoked;
+}
+
+async function revokeAllUserSessions(username) {
+  return revokeOtherSessions(username, '__none__');
+}
+
+async function getActiveSessionCountsMap() {
+  if (mongoConnected) {
+    const agg = await SessionModel.aggregate([
+      { $match: { revoked: false } },
+      { $group: { _id: '$username', count: { $sum: 1 } } },
+    ]);
+    const map = {};
+    for (const row of agg) map[row._id] = row.count;
+    return map;
+  }
+  const db = store.getDb();
+  const map = {};
+  for (const s of db.sessions || []) {
+    if (!s.revoked) map[s.username] = (map[s.username] || 0) + 1;
+  }
+  return map;
+}
+
 module.exports = {
   initDb,
   isMongoConnected,
@@ -521,4 +643,12 @@ module.exports = {
   getAuditLogs,
   getMessageCounts,
   getRoomMessageCountsMap,
+  createSession,
+  getSession,
+  listUserSessions,
+  touchSession,
+  revokeSession,
+  revokeOtherSessions,
+  revokeAllUserSessions,
+  getActiveSessionCountsMap,
 };

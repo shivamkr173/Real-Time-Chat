@@ -199,19 +199,106 @@ async function sendPasswordResetOtp(to, name, otp) {
   return sendMail({ to, subject, html, text });
 }
 
-async function sendPasswordChangedAlert(to, name, username) {
-  const when = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
-  const subject = 'Security Alert: Your KRCC Chat password was changed';
-  const text = `Hi ${name || username},\n\nThe password for your KRCC Chat account (@${username}) was changed on ${when} IST.\n\nIf this wasn't you, reset your password immediately or contact the administrator.`;
-  const html = `
-    <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#0f1219;color:#e8eaf0;border-radius:14px;border:1px solid #22293a">
-      <h2 style="margin:0 0 10px;color:#6bcb77">Password Changed Successfully</h2>
-      <p style="font-size:14px;color:#c5cad8">Hi <strong>${name || username}</strong>,</p>
-      <p style="font-size:14px;color:#c5cad8">Your KRCC Chat password for <strong>@${username}</strong> was just changed on:</p>
-      <p style="font-size:13px;background:#181d29;padding:10px 14px;border-radius:8px;color:#e8eaf0"><strong>${when} IST</strong></p>
-      <p style="font-size:12px;color:#ff8a8a;margin-top:16px">If you did NOT make this change, please reset your password immediately using "Forgot Password" on the login screen.</p>
+function wrapCard(title, accentColor, bodyHtml) {
+  return `
+    <div style="font-family:Arial,sans-serif;max-width:500px;margin:0 auto;padding:24px;background:#0f1219;color:#e8eaf0;border-radius:14px;border:1px solid #22293a">
+      <h2 style="margin:0 0 12px;color:${accentColor}">${title}</h2>
+      ${bodyHtml}
+      <hr style="border:none;border-top:1px solid #22293a;margin:20px 0 12px"/>
+      <p style="font-size:11px;color:#5a6070;margin:0">KRCC Chat · Verified &amp; End-to-End Encrypted</p>
     </div>
   `;
+}
+
+async function sendPasswordChangedAlert(to, name, username, resetUrl) {
+  const when = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+  const subject = 'Security Alert: Your KRCC Chat password was changed';
+  const resetLine = resetUrl
+    ? `\n\nIf this wasn't you, click here to reset your password immediately:\n${resetUrl}`
+    : `\n\nIf this wasn't you, use "Forgot password?" on the login screen immediately.`;
+  const text = `Hi ${name || username},\n\nYour KRCC Chat password for @${username} was changed on ${when} IST.${resetLine}`;
+  const btnHtml = resetUrl
+    ? `<div style="margin:18px 0"><a href="${resetUrl}" style="display:inline-block;background:#ff6b6b;color:#fff;text-decoration:none;font-weight:bold;padding:12px 20px;border-radius:9px;font-size:14px">If this wasn't you, click here to Reset Password</a></div>
+       <p style="font-size:11px;color:#7c8299;word-break:break-all">Or open: <a href="${resetUrl}" style="color:#00d4ff">${resetUrl}</a> (link valid for 30 minutes)</p>`
+    : `<p style="font-size:12px;color:#ff8a8a;margin-top:14px">If you did NOT make this change, reset your password immediately using "Forgot password?" on the login screen.</p>`;
+  const html = wrapCard(
+    'Your Password Was Changed',
+    '#6bcb77',
+    `<p style="font-size:14px;color:#c5cad8">Hi <strong>${name || username}</strong>,</p>
+     <p style="font-size:14px;color:#c5cad8">The password for your KRCC Chat account (<strong>@${username}</strong>) was changed on:</p>
+     <p style="font-size:13px;background:#181d29;padding:10px 14px;border-radius:8px;color:#e8eaf0"><strong>${when} IST</strong></p>
+     ${btnHtml}`
+  );
+  return sendMail({ to, subject, html, text });
+}
+
+async function sendFriendRequestEmail(to, name, fromUser, appUrl) {
+  const subject = `@${fromUser} sent you a friend request on KRCC Chat`;
+  const text = `Hi ${name || 'there'},\n\n@${fromUser} sent you a friend request on KRCC Chat. Open the app to accept or reject: ${appUrl || ''}`;
+  const html = wrapCard(
+    'New Friend Request',
+    '#00d4ff',
+    `<p style="font-size:14px;color:#c5cad8">Hi <strong>${name || 'there'}</strong>,</p>
+     <p style="font-size:14px;color:#c5cad8"><strong>@${fromUser}</strong> sent you a friend request on KRCC Chat. Accept it to unlock E2EE private chats and audio/video calls!</p>
+     ${appUrl ? `<div style="margin:16px 0"><a href="${appUrl}" style="display:inline-block;background:#00d4ff;color:#0a0c12;text-decoration:none;font-weight:bold;padding:10px 18px;border-radius:9px;font-size:13px">Open KRCC Chat</a></div>` : ''}`
+  );
+  return sendMail({ to, subject, html, text });
+}
+
+async function sendFriendAcceptedEmail(to, name, fromUser, appUrl) {
+  const subject = `@${fromUser} accepted your friend request!`;
+  const text = `Hi ${name || 'there'},\n\n@${fromUser} accepted your friend request on KRCC Chat. You can now chat privately (E2EE) and make audio/video calls! ${appUrl || ''}`;
+  const html = wrapCard(
+    'Friend Request Accepted',
+    '#6bcb77',
+    `<p style="font-size:14px;color:#c5cad8">Hi <strong>${name || 'there'}</strong>,</p>
+     <p style="font-size:14px;color:#c5cad8"><strong>@${fromUser}</strong> accepted your friend request! You can now start an End-to-End Encrypted chat or audio/video call.</p>
+     ${appUrl ? `<div style="margin:16px 0"><a href="${appUrl}" style="display:inline-block;background:#6bcb77;color:#0a0c12;text-decoration:none;font-weight:bold;padding:10px 18px;border-radius:9px;font-size:13px">Start Chatting</a></div>` : ''}`
+  );
+  return sendMail({ to, subject, html, text });
+}
+
+async function sendNewMessageEmail(to, name, fromUser, appUrl) {
+  const subject = `New encrypted message from @${fromUser} on KRCC Chat`;
+  const text = `Hi ${name || 'there'},\n\nYou received a new End-to-End Encrypted message from @${fromUser} on KRCC Chat. Open the app to read it safely: ${appUrl || ''}`;
+  const html = wrapCard(
+    'New Encrypted Message',
+    '#c77dff',
+    `<p style="font-size:14px;color:#c5cad8">Hi <strong>${name || 'there'}</strong>,</p>
+     <p style="font-size:14px;color:#c5cad8">You have a new End-to-End Encrypted message from <strong>@${fromUser}</strong>.</p>
+     <p style="font-size:12px;color:#7c8299">For your privacy, message content is never included in emails.</p>
+     ${appUrl ? `<div style="margin:16px 0"><a href="${appUrl}" style="display:inline-block;background:#c77dff;color:#0a0c12;text-decoration:none;font-weight:bold;padding:10px 18px;border-radius:9px;font-size:13px">Open &amp; Read Message</a></div>` : ''}`
+  );
+  return sendMail({ to, subject, html, text });
+}
+
+async function sendProfileUpdatedEmail(to, name, username, changedFields, appUrl) {
+  const when = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+  const list = changedFields?.length ? changedFields.join(', ') : 'profile details';
+  const subject = 'Your KRCC Chat profile was updated';
+  const text = `Hi ${name || username},\n\nYour KRCC Chat profile (@${username}) was updated (${list}) on ${when} IST.\nIf this wasn't you, secure your account immediately: ${appUrl || ''}`;
+  const html = wrapCard(
+    'Profile Updated',
+    '#00d4ff',
+    `<p style="font-size:14px;color:#c5cad8">Hi <strong>${name || username}</strong>,</p>
+     <p style="font-size:14px;color:#c5cad8">Your profile (<strong>@${username}</strong>) was just updated on <strong>${when} IST</strong>.</p>
+     <p style="font-size:13px;background:#181d29;padding:10px 14px;border-radius:8px;color:#e8eaf0">Updated fields: <strong>${list}</strong></p>
+     <p style="font-size:12px;color:#7c8299">If you didn't make this change, check your Active Sessions and change your password.</p>
+     ${appUrl ? `<div style="margin:14px 0"><a href="${appUrl}" style="display:inline-block;background:#00d4ff;color:#0a0c12;text-decoration:none;font-weight:bold;padding:10px 18px;border-radius:9px;font-size:13px">Review Account</a></div>` : ''}`
+  );
+  return sendMail({ to, subject, html, text });
+}
+
+async function sendAccountStatusEmail(to, name, username, title, details, appUrl) {
+  const subject = `KRCC Chat Account Update: ${title}`;
+  const text = `Hi ${name || username},\n\n${details}\n${appUrl || ''}`;
+  const html = wrapCard(
+    title,
+    '#ffd93d',
+    `<p style="font-size:14px;color:#c5cad8">Hi <strong>${name || username}</strong>,</p>
+     <p style="font-size:14px;color:#c5cad8">${details}</p>
+     ${appUrl ? `<div style="margin:14px 0"><a href="${appUrl}" style="display:inline-block;background:#ffd93d;color:#0a0c12;text-decoration:none;font-weight:bold;padding:10px 18px;border-radius:9px;font-size:13px">Open KRCC Chat</a></div>` : ''}`
+  );
   return sendMail({ to, subject, html, text });
 }
 
@@ -222,4 +309,9 @@ module.exports = {
   sendVerificationOtp,
   sendPasswordResetOtp,
   sendPasswordChangedAlert,
+  sendFriendRequestEmail,
+  sendFriendAcceptedEmail,
+  sendNewMessageEmail,
+  sendProfileUpdatedEmail,
+  sendAccountStatusEmail,
 };

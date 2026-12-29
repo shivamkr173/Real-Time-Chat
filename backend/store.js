@@ -150,8 +150,39 @@ function addAuditLog(action, actor, target, details) {
   saveDb();
 }
 
+function generateResetToken() {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+function parseUserAgent(ua = '') {
+  const s = String(ua);
+  let browser = 'Browser';
+  if (/Edg\//i.test(s)) browser = 'Edge';
+  else if (/OPR\//i.test(s) || /Opera/i.test(s)) browser = 'Opera';
+  else if (/Chrome\//i.test(s)) browser = 'Chrome';
+  else if (/Firefox\//i.test(s)) browser = 'Firefox';
+  else if (/Safari\//i.test(s) && !/Chrome/i.test(s)) browser = 'Safari';
+  else if (/node|curl/i.test(s)) browser = 'API Client';
+
+  let os = 'Unknown OS';
+  if (/Android/i.test(s)) os = 'Android';
+  else if (/iPhone|iPad|iPod/i.test(s)) os = 'iOS';
+  else if (/Windows/i.test(s)) os = 'Windows';
+  else if (/Mac OS X|Macintosh/i.test(s)) os = 'macOS';
+  else if (/Linux/i.test(s)) os = 'Linux';
+
+  return `${browser} · ${os}`;
+}
+
+function extractIp(req) {
+  const fwd = req?.headers?.['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+  return req?.socket?.remoteAddress || 'unknown';
+}
+
 function sanitizeUser(user, { includeEmail = true } = {}) {
   if (!user) return null;
+  const defaultPrefs = { security: true, friends: true, messages: true, profile: true };
   return {
     username: user.username,
     name: user.name || user.username,
@@ -165,6 +196,7 @@ function sanitizeUser(user, { includeEmail = true } = {}) {
     statusText: user.statusText || 'Available',
     avatarUrl: user.avatarUrl || null,
     publicKey: user.publicKey || null,
+    emailPrefs: { ...defaultPrefs, ...(user.emailPrefs || {}) },
     friends: user.friends || [],
     incomingRequests: user.incomingRequests || [],
     outgoingRequests: user.outgoingRequests || [],
@@ -200,8 +232,11 @@ module.exports = {
   hashPassword,
   verifyPassword,
   generateOtp,
+  generateResetToken,
   hashOtp,
   verifyOtpHash,
+  parseUserAgent,
+  extractIp,
   signToken,
   verifyToken,
   addAuditLog,

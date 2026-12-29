@@ -516,7 +516,7 @@ export default function ChatRoom({
 
   // User Panel & Profile Viewing
   const [showUserPanel, setShowUserPanel] = useState(false);
-  const [userPanelTab, setUserPanelTab] = useState('profile'); // 'profile' | 'password'
+  const [userPanelTab, setUserPanelTab] = useState('profile'); // 'profile' | 'password' | 'sessions' | 'alerts'
   const [profileName, setProfileName] = useState(currentUser.name || currentUser.username);
   const [profileBio, setProfileBio] = useState(currentUser.bio || '');
   const [profileStatus, setProfileStatus] = useState(currentUser.statusText || 'Available');
@@ -524,6 +524,14 @@ export default function ChatRoom({
   const [profileDob, setProfileDob] = useState(currentUser.dob || '');
   const [profileAvatar, setProfileAvatar] = useState(currentUser.avatarUrl || null);
   const [savingProfile, setSavingProfile] = useState(false);
+
+  // Sessions & Email Alerts state
+  const [sessions, setSessions] = useState([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [emailPrefs, setEmailPrefs] = useState(
+    currentUser.emailPrefs || { security: true, friends: true, messages: true, profile: true }
+  );
+  const [savingPrefs, setSavingPrefs] = useState(false);
 
   // Change Password fields
   const [curPass, setCurPass] = useState('');
@@ -986,6 +994,53 @@ export default function ChatRoom({
     }
   };
 
+  const loadSessions = useCallback(async () => {
+    setLoadingSessions(true);
+    try {
+      const res = await apiFetch('/api/auth/sessions', { token });
+      setSessions(res.sessions || []);
+    } catch {} finally {
+      setLoadingSessions(false);
+    }
+  }, [token]);
+
+  const handleRevokeSession = async (sid) => {
+    try {
+      const res = await apiFetch(`/api/auth/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE', token });
+      if (res.wasCurrent) {
+        onLogout();
+        return;
+      }
+      showToast('Device session logged out!');
+      loadSessions();
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    try {
+      const res = await apiFetch('/api/auth/sessions/revoke-others', { method: 'POST', token });
+      showToast(`Logged out ${res.revokedCount || 0} other device(s)!`);
+      loadSessions();
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  const handleSaveEmailPrefs = async (nextPrefs) => {
+    setEmailPrefs(nextPrefs);
+    setSavingPrefs(true);
+    try {
+      await apiFetch('/api/auth/email-prefs', { method: 'PUT', token, body: nextPrefs });
+      showToast('📧 Email alert preferences saved!');
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
+
   const otherRoomUsers = roomUsers.filter((u) => u !== username);
   const friendNamesSet = useMemo(() => new Set(friends.map((f) => f.username)), [friends]);
   const roomFriends = otherRoomUsers.filter((u) => friendNamesSet.has(u));
@@ -1217,16 +1272,22 @@ export default function ChatRoom({
               <button className="modal-close" onClick={() => setShowUserPanel(false)}>✕</button>
             </div>
 
-            <div className="sidebar-tabs" style={{ padding: '0 0 12px', borderBottom: '1px solid var(--border)', marginBottom: 12 }}>
+            <div className="user-panel-tabs">
               <button className={`s-tab ${userPanelTab === 'profile' ? 'active' : ''}`} onClick={() => setUserPanelTab('profile')}>
-                Profile &amp; Bio
+                Profile
               </button>
               <button className={`s-tab ${userPanelTab === 'password' ? 'active' : ''}`} onClick={() => { setUserPanelTab('password'); setPassErr(''); setPassMsg(''); }}>
-                🔒 Change Password
+                🔒 Password
+              </button>
+              <button className={`s-tab ${userPanelTab === 'sessions' ? 'active' : ''}`} onClick={() => { setUserPanelTab('sessions'); loadSessions(); }}>
+                🖥️ Sessions
+              </button>
+              <button className={`s-tab ${userPanelTab === 'alerts' ? 'active' : ''}`} onClick={() => setUserPanelTab('alerts')}>
+                🔔 Alerts
               </button>
             </div>
 
-            {userPanelTab === 'profile' ? (
+            {userPanelTab === 'profile' && (
               <>
                 <div className="user-panel-top">
                   <div style={{ position: 'relative', cursor: 'pointer' }} onClick={() => avatarInputRef.current?.click()} title="Click to change avatar">
@@ -1263,7 +1324,7 @@ export default function ChatRoom({
                           avatarUrl: profileAvatar,
                         },
                       });
-                      showToast('✅ Profile saved to database!');
+                      showToast('✅ Profile saved & email alert sent!');
                       setShowUserPanel(false);
                     } catch (err) {
                       alert(err.message);
@@ -1316,10 +1377,12 @@ export default function ChatRoom({
                   </div>
                 </form>
               </>
-            ) : (
+            )}
+
+            {userPanelTab === 'password' && (
               <form className="modal-form" onSubmit={handleChangePassword}>
                 <p style={{ fontSize: 12, color: '#7c8299' }}>
-                  Password change karne par aapke registered Gmail (<strong>{currentUser.email || 'admin'}</strong>) par security alert email bheja jayega.
+                  Password change hone par aapke Gmail (<strong>{currentUser.email || ''}</strong>) par security alert + <strong>"If not you, click here to reset"</strong> link jayega aur baaki devices logout ho jayenge.
                 </p>
                 <label className="field-label">Current Password</label>
                 <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={curPass} onChange={(e) => setCurPass(e.target.value)} placeholder="Current password" />
@@ -1333,6 +1396,101 @@ export default function ChatRoom({
                   {savingPass ? 'Updating...' : 'Update Password & Send Alert'}
                 </button>
               </form>
+            )}
+
+            {userPanelTab === 'sessions' && (
+              <div className="modal-form">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontSize: 12, color: '#7c8299' }}>Active logged-in devices ({sessions.length})</span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button type="button" className="f-chip" onClick={loadSessions}>↻ Refresh</button>
+                    {sessions.length > 1 && (
+                      <button type="button" className="btn-sm warn-btn" onClick={handleRevokeOtherSessions}>
+                        Logout All Others
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {loadingSessions ? (
+                  <p className="modal-empty">Loading sessions...</p>
+                ) : sessions.length === 0 ? (
+                  <p className="modal-empty">No tracked sessions found.</p>
+                ) : (
+                  <div className="sessions-list">
+                    {sessions.map((s) => (
+                      <div key={s.sid} className={`session-row ${s.isCurrent ? 'current' : ''}`}>
+                        <div className="session-meta">
+                          <div className="session-device">
+                            🖥️ {s.device || 'Browser'}
+                            {s.isCurrent && <span className="session-curr-badge">This Device</span>}
+                          </div>
+                          <div className="session-sub">
+                            IP: {s.ip} · Active: {new Date(s.lastActiveAt).toLocaleString()}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="tbl-btn danger"
+                          onClick={() => handleRevokeSession(s.sid)}
+                        >
+                          {s.isCurrent ? 'Logout' : 'Revoke'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {userPanelTab === 'alerts' && (
+              <div className="modal-form">
+                <p style={{ fontSize: 12, color: '#7c8299' }}>
+                  Gmail alerts sent to: <strong>{currentUser.email || '—'}</strong>
+                </p>
+                <label className="alert-pref-row">
+                  <input type="checkbox" checked disabled />
+                  <div>
+                    <strong>Security &amp; Password Alerts</strong>
+                    <span>Password change + reset link, account bans/role updates (always ON)</span>
+                  </div>
+                </label>
+                <label className="alert-pref-row">
+                  <input
+                    type="checkbox"
+                    checked={emailPrefs.friends !== false}
+                    disabled={savingPrefs}
+                    onChange={(e) => handleSaveEmailPrefs({ ...emailPrefs, friends: e.target.checked })}
+                  />
+                  <div>
+                    <strong>Friend Requests &amp; Accepts</strong>
+                    <span>Email jab koi friend request bheje ya accept kare</span>
+                  </div>
+                </label>
+                <label className="alert-pref-row">
+                  <input
+                    type="checkbox"
+                    checked={emailPrefs.messages !== false}
+                    disabled={savingPrefs}
+                    onChange={(e) => handleSaveEmailPrefs({ ...emailPrefs, messages: e.target.checked })}
+                  />
+                  <div>
+                    <strong>Private Encrypted Messages (DMs)</strong>
+                    <span>Max 1 email per 5 min per sender (message content kabhi email me nahi jaata)</span>
+                  </div>
+                </label>
+                <label className="alert-pref-row">
+                  <input
+                    type="checkbox"
+                    checked={emailPrefs.profile !== false}
+                    disabled={savingPrefs}
+                    onChange={(e) => handleSaveEmailPrefs({ ...emailPrefs, profile: e.target.checked })}
+                  />
+                  <div>
+                    <strong>Profile Updates</strong>
+                    <span>Email jab aapka naam, bio, status, DOB, gender, ya avatar change ho</span>
+                  </div>
+                </label>
+              </div>
             )}
           </div>
         </div>

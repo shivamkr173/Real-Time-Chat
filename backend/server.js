@@ -414,12 +414,45 @@ function kickSocketsBySessionIds(username, sids, reason) {
   }
 }
 
+async function pushNotification({ recipient, type, actor = '', actorName = '', message = '', postId = null, reactionType = null }) {
+  if (!recipient) return null;
+  try {
+    const notification = await db.createNotification({
+      recipient,
+      type,
+      actor,
+      actorName: actorName || actor,
+      message,
+      postId,
+      reactionType,
+    });
+    const unreadCount = await db.countUnreadNotifications(recipient);
+    sendToUsername(recipient, {
+      type: 'NOTIFICATION',
+      notification,
+      unreadCount,
+    });
+    return notification;
+  } catch (err) {
+    console.error('pushNotification error:', err.message);
+    return null;
+  }
+}
+
 async function issueSessionToken(user, req) {
   const sid = `sid-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const device = store.parseUserAgent(req?.headers?.['user-agent'] || '');
   const ip = store.extractIp(req);
   await db.createSession({ sid, username: user.username, device, ip });
   const token = store.signToken({ username: user.username, role: user.role, sid });
+  // Persist & push real-time security login notification
+  pushNotification({
+    recipient: user.username,
+    type: 'login',
+    actor: user.username,
+    actorName: user.name || user.username,
+    message: `New login from ${device || 'Browser'}${ip && ip !== 'unknown' ? ` (${ip})` : ''}`,
+  });
   return { token, sid };
 }
 
@@ -1636,17 +1669,30 @@ app.post('/api/posts/:id/like', requireAuth, async (req, res) => {
   const reactions = (post.reactions && typeof post.reactions === 'object' && !Array.isArray(post.reactions))
     ? { ...post.reactions }
     : {};
+  let addedLike = false;
   if (likes.has(req.user.username)) {
     likes.delete(req.user.username);
     delete reactions[req.user.username];
   } else {
     likes.add(req.user.username);
     reactions[req.user.username] = 'like';
+    addedLike = true;
   }
   const updated = await db.updatePost(post.id, { likes: [...likes], reactions });
   const allUsers = await db.listUsers();
   const enriched = enrichPost(updated, new Map(allUsers.map((u) => [u.username, u])));
   broadcastToAll({ type: 'POSTS_UPDATE', postId: post.id });
+  if (addedLike && post.author !== req.user.username) {
+    pushNotification({
+      recipient: post.author,
+      type: 'react',
+      actor: req.user.username,
+      actorName: req.user.name || req.user.username,
+      message: `${req.user.name || req.user.username} liked your post`,
+      postId: post.id,
+      reactionType: 'like',
+    });
+  }
   res.json({ post: enriched });
 });
 
@@ -1663,16 +1709,30 @@ app.post('/api/posts/:id/react', requireAuth, async (req, res) => {
   for (const u of post.likes || []) {
     if (!reactions[u]) reactions[u] = 'like';
   }
+  let addedReaction = false;
   if (reactions[req.user.username] === type) {
     delete reactions[req.user.username];
   } else {
     reactions[req.user.username] = type;
+    addedReaction = true;
   }
   const likes = Object.keys(reactions);
   const updated = await db.updatePost(post.id, { reactions, likes });
   const allUsers = await db.listUsers();
   const enriched = enrichPost(updated, new Map(allUsers.map((u) => [u.username, u])));
   broadcastToAll({ type: 'POSTS_UPDATE', postId: post.id });
+  if (addedReaction && post.author !== req.user.username) {
+    const label = type.charAt(0).toUpperCase() + type.slice(1);
+    pushNotification({
+      recipient: post.author,
+      type: 'react',
+      actor: req.user.username,
+      actorName: req.user.name || req.user.username,
+      message: `${req.user.name || req.user.username} reacted (${label}) to your post`,
+      postId: post.id,
+      reactionType: type,
+    });
+  }
   res.json({ post: enriched });
 });
 
@@ -1695,6 +1755,17 @@ app.post('/api/posts/:id/comments', requireAuth, async (req, res) => {
   const allUsers = await db.listUsers();
   const enriched = enrichPost(updated, new Map(allUsers.map((u) => [u.username, u])));
   broadcastToAll({ type: 'POSTS_UPDATE', postId: post.id });
+  if (post.author !== req.user.username) {
+    const snippet = cleanText.length > 50 ? `${cleanText.slice(0, 50)}…` : cleanText;
+    pushNotification({
+      recipient: post.author,
+      type: 'comment',
+      actor: req.user.username,
+      actorName: req.user.name || req.user.username,
+      message: `${req.user.name || req.user.username} commented: "${snippet}"`,
+      postId: post.id,
+    });
+  }
   res.status(201).json({ post: enriched, comment });
 });
 
@@ -1746,6 +1817,115 @@ app.delete('/api/posts/:id', requireAuth, async (req, res) => {
   await db.addAuditLog('POST_DELETE', req.user.username, post.id, 'Post deleted');
   broadcastToAll({ type: 'POSTS_UPDATE' });
   res.json({ ok: true });
+});
+
+// ─────────────────────────────────────────────
+// Notifications REST APIs (react / comment / friend / login)
+// ─────────────────────────────────────────────
+app.get('/api/notifications', requireAuth, async (req, res) => {
+  const [list, unreadCount] = await Promise.all([
+    db.listNotificationsForUser(req.user.username, 60),
+    db.countUnreadNotifications(req.user.username),
+  ]);
+  const allUsers = await db.listUsers();
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+  const notifications = list.map((n) => {
+    const actorUser = userMap.get(n.actor);
+    return {
+      ...n,
+      actorName: actorUser?.name || n.actorName || n.actor,
+      actorAvatar: actorUser?.avatarUrl || null,
+    };
+  });
+  res.json({ notifications, unreadCount });
+});
+
+app.post('/api/notifications/read-all', requireAuth, async (req, res) => {
+  await db.markAllNotificationsRead(req.user.username);
+  res.json({ ok: true, unreadCount: 0 });
+});
+
+app.post('/api/notifications/:id/read', requireAuth, async (req, res) => {
+  await db.markNotificationRead(req.user.username, req.params.id);
+  const unreadCount = await db.countUnreadNotifications(req.user.username);
+  res.json({ ok: true, unreadCount });
+});
+
+app.delete('/api/notifications', requireAuth, async (req, res) => {
+  await db.clearNotificationsForUser(req.user.username);
+  res.json({ ok: true, unreadCount: 0 });
+});
+
+// ─────────────────────────────────────────────
+// Persistent Search History REST APIs (never auto-clears!)
+// ─────────────────────────────────────────────
+app.get('/api/search-history', requireAuth, async (req, res) => {
+  const me = await db.findUser(req.user.username);
+  const raw = Array.isArray(me?.searchHistory) ? me.searchHistory : [];
+  const allUsers = await db.listUsers();
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+  const history = raw.map((item) => {
+    if (item.targetUsername) {
+      const u = userMap.get(item.targetUsername);
+      if (u) {
+        return { ...item, name: u.name || u.username, avatarUrl: u.avatarUrl || null, online: userSockets.has(u.username) };
+      }
+    }
+    return item;
+  });
+  res.json({ history });
+});
+
+app.post('/api/search-history', requireAuth, async (req, res) => {
+  const me = await db.findUser(req.user.username);
+  if (!me) return res.status(404).json({ error: 'User not found.' });
+  const targetUsername = req.body?.targetUsername ? String(req.body.targetUsername).trim() : '';
+  const query = String(req.body?.query || targetUsername || '').trim().slice(0, 80);
+  if (!query) return res.status(400).json({ error: 'Query is required.' });
+
+  let entry = {
+    id: `srch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    query,
+    targetUsername: null,
+    name: null,
+    avatarUrl: null,
+    timestamp: Date.now(),
+  };
+
+  if (targetUsername) {
+    const targetUser = await db.findUser(targetUsername);
+    if (targetUser) {
+      entry.targetUsername = targetUser.username;
+      entry.query = targetUser.username;
+      entry.name = targetUser.name || targetUser.username;
+      entry.avatarUrl = targetUser.avatarUrl || null;
+    }
+  }
+
+  const prev = Array.isArray(me.searchHistory) ? me.searchHistory : [];
+  const deduped = prev.filter((item) => {
+    if (entry.targetUsername && item.targetUsername) return item.targetUsername !== entry.targetUsername;
+    return String(item.query || '').toLowerCase() !== entry.query.toLowerCase();
+  });
+  const next = [entry, ...deduped].slice(0, 25);
+  await db.updateUser(me.username, { searchHistory: next });
+  res.json({ history: next, entry });
+});
+
+app.delete('/api/search-history/:id', requireAuth, async (req, res) => {
+  const me = await db.findUser(req.user.username);
+  if (!me) return res.status(404).json({ error: 'User not found.' });
+  const prev = Array.isArray(me.searchHistory) ? me.searchHistory : [];
+  const next = prev.filter((item) => item.id !== req.params.id);
+  await db.updateUser(me.username, { searchHistory: next });
+  res.json({ history: next });
+});
+
+app.delete('/api/search-history', requireAuth, async (req, res) => {
+  const me = await db.findUser(req.user.username);
+  if (!me) return res.status(404).json({ error: 'User not found.' });
+  await db.updateUser(me.username, { searchHistory: [] });
+  res.json({ history: [] });
 });
 
 // ─────────────────────────────────────────────
@@ -2237,6 +2417,14 @@ wss.on('connection', (ws) => {
           ]);
           await syncUserFriendState(me.username);
           await syncUserFriendState(target.username);
+          sendToUsername(target.username, { type: 'FRIEND_NOTIFICATION', from: me.username, action: 'accepted' });
+          pushNotification({
+            recipient: target.username,
+            type: 'friend_accept',
+            actor: me.username,
+            actorName: me.name || me.username,
+            message: `${me.name || me.username} accepted your friend request`,
+          });
           if (canSendPrefEmail(target, 'friends')) {
             mailer.sendFriendAcceptedEmail(target.email, target.name, me.username, getAppBaseUrl()).catch(() => {});
           }
@@ -2255,6 +2443,13 @@ wss.on('connection', (ws) => {
         await syncUserFriendState(me.username);
         await syncUserFriendState(target.username);
         sendToUsername(target.username, { type: 'FRIEND_NOTIFICATION', from: me.username, action: 'request' });
+        pushNotification({
+          recipient: target.username,
+          type: 'friend_request',
+          actor: me.username,
+          actorName: me.name || me.username,
+          message: `${me.name || me.username} sent you a friend request`,
+        });
         if (canSendPrefEmail(target, 'friends')) {
           mailer.sendFriendRequestEmail(target.email, target.name, me.username, getAppBaseUrl())
             .catch((e) => console.error('Friend request email failed:', e.message));
@@ -2282,6 +2477,13 @@ wss.on('connection', (ws) => {
         await syncUserFriendState(me.username);
         await syncUserFriendState(target.username);
         sendToUsername(target.username, { type: 'FRIEND_NOTIFICATION', from: me.username, action: 'accepted' });
+        pushNotification({
+          recipient: target.username,
+          type: 'friend_accept',
+          actor: me.username,
+          actorName: me.name || me.username,
+          message: `${me.name || me.username} accepted your friend request`,
+        });
         if (canSendPrefEmail(target, 'friends')) {
           mailer.sendFriendAcceptedEmail(target.email, target.name, me.username, getAppBaseUrl())
             .catch((e) => console.error('Friend accepted email failed:', e.message));

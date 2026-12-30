@@ -84,6 +84,7 @@ function createInitialDb() {
     roomHistory: {},
     posts: [],
     callLogs: [],
+    notifications: [],
     auditLogs: [
       {
         id: `log-${Date.now()}`,

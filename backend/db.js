@@ -34,6 +34,7 @@ const userSchema = new mongoose.Schema({
   friends: { type: [String], default: [] },
   incomingRequests: { type: [String], default: [] },
   outgoingRequests: { type: [String], default: [] },
+  searchHistory: { type: mongoose.Schema.Types.Mixed, default: () => [] },
   createdAt: { type: Number, default: () => Date.now() },
   lastSeen: { type: Number, default: () => Date.now() },
 });
@@ -158,6 +159,19 @@ const auditLogSchema = new mongoose.Schema({
   timestamp: { type: Number, default: () => Date.now(), index: true },
 });
 
+const notificationSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  recipient: { type: String, required: true, index: true },
+  type: { type: String, required: true }, // react | comment | friend_request | friend_accept | login
+  actor: { type: String, default: '' },
+  actorName: { type: String, default: '' },
+  message: { type: String, default: '' },
+  postId: { type: String, default: null },
+  reactionType: { type: String, default: null },
+  read: { type: Boolean, default: false, index: true },
+  createdAt: { type: Number, default: () => Date.now(), index: true },
+});
+
 const UserModel = mongoose.model('User', userSchema);
 const SessionModel = mongoose.model('Session', sessionSchema);
 const RoomModel = mongoose.model('Room', roomSchema);
@@ -167,6 +181,7 @@ const CallLogModel = mongoose.model('CallLog', callLogSchema);
 const PostModel = mongoose.model('Post', postSchema);
 const SettingModel = mongoose.model('Setting', settingSchema);
 const AuditLogModel = mongoose.model('AuditLog', auditLogSchema);
+const NotificationModel = mongoose.model('Notification', notificationSchema);
 
 function normalizeMongoUri(raw) {
   const m = (raw || '').trim().match(/^(mongodb(?:\+srv)?:\/\/)([^:]+):(.*)@([^@\/]+)(\/.*)?$/);
@@ -914,6 +929,109 @@ async function getActiveSessionCountsMap() {
   return map;
 }
 
+// ─────────────────────────────────────────────
+// Notifications (MongoDB + local JSON fallback)
+// ─────────────────────────────────────────────
+async function createNotification(data) {
+  const notif = {
+    id: data.id || `ntf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    recipient: data.recipient,
+    type: data.type,
+    actor: data.actor || '',
+    actorName: data.actorName || data.actor || '',
+    message: String(data.message || '').slice(0, 240),
+    postId: data.postId || null,
+    reactionType: data.reactionType || null,
+    read: false,
+    createdAt: data.createdAt || Date.now(),
+  };
+  if (mongoConnected) {
+    const doc = await NotificationModel.create(notif);
+    return doc.toObject();
+  }
+  const db = store.getDb();
+  if (!Array.isArray(db.notifications)) db.notifications = [];
+  db.notifications.push(notif);
+  // Keep local store lean (max 500 notifications overall)
+  if (db.notifications.length > 500) {
+    db.notifications = db.notifications.slice(-500);
+  }
+  store.saveDb();
+  return notif;
+}
+
+async function listNotificationsForUser(username, limit = 60) {
+  const lim = Math.min(Math.max(Number(limit) || 60, 1), 150);
+  if (mongoConnected) {
+    const docs = await NotificationModel.find({ recipient: username })
+      .sort({ createdAt: -1 })
+      .limit(lim)
+      .lean();
+    return docs;
+  }
+  const db = store.getDb();
+  return (db.notifications || [])
+    .filter((n) => n.recipient === username)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    .slice(0, lim);
+}
+
+async function countUnreadNotifications(username) {
+  if (mongoConnected) {
+    return NotificationModel.countDocuments({ recipient: username, read: false });
+  }
+  const db = store.getDb();
+  return (db.notifications || []).filter((n) => n.recipient === username && !n.read).length;
+}
+
+async function markNotificationRead(username, id) {
+  if (mongoConnected) {
+    const doc = await NotificationModel.findOneAndUpdate(
+      { id, recipient: username },
+      { $set: { read: true } },
+      { new: true }
+    ).lean();
+    return doc;
+  }
+  const db = store.getDb();
+  const item = (db.notifications || []).find((n) => n.id === id && n.recipient === username);
+  if (!item) return null;
+  item.read = true;
+  store.saveDb();
+  return item;
+}
+
+async function markAllNotificationsRead(username) {
+  if (mongoConnected) {
+    await NotificationModel.updateMany(
+      { recipient: username, read: false },
+      { $set: { read: true } }
+    );
+    return true;
+  }
+  const db = store.getDb();
+  let changed = false;
+  for (const n of db.notifications || []) {
+    if (n.recipient === username && !n.read) {
+      n.read = true;
+      changed = true;
+    }
+  }
+  if (changed) store.saveDb();
+  return true;
+}
+
+async function clearNotificationsForUser(username) {
+  if (mongoConnected) {
+    await NotificationModel.deleteMany({ recipient: username });
+    return true;
+  }
+  const db = store.getDb();
+  db.notifications = (db.notifications || []).filter((n) => n.recipient !== username);
+  store.saveDb();
+  return true;
+}
+
 module.exports = {
   initDb,
   isMongoConnected,
@@ -962,4 +1080,10 @@ module.exports = {
   revokeOtherSessions,
   revokeAllUserSessions,
   getActiveSessionCountsMap,
+  createNotification,
+  listNotificationsForUser,
+  countUnreadNotifications,
+  markNotificationRead,
+  markAllNotificationsRead,
+  clearNotificationsForUser,
 };

@@ -4,6 +4,9 @@ import { apiFetch } from './api';
 import { deriveSharedKey, deriveRoomKey, encryptText, decryptText, getLocalPrivateKeys } from './crypto';
 import PostsPanel from './PostsPanel';
 import { PostComposer, PostCard } from './PostCard';
+import NotificationsPanel from './NotificationsPanel';
+import SearchPage from './SearchPage';
+import ProfilePage from './ProfilePage';
 import {
   IcoLock,
   IcoUsers,
@@ -21,19 +24,18 @@ import {
   IcoPin,
   IcoEdit,
   IcoReply,
-  IcoKey,
   IcoLaptop,
   IcoBell,
-  IcoRefresh,
   IcoDownload,
   IcoX,
   IcoCheck,
   IcoHash,
-  IcoMenu,
   IcoMoreVertical,
   IcoArrowDown,
   IcoArrowUp,
+  IcoArrowLeft,
   IcoUserPlus,
+  IcoHome,
 } from './Icons';
 import { useGroupWebRTC, GroupCallOverlay } from './GroupCall';
 import {
@@ -442,12 +444,19 @@ export default function ChatRoom({
   const [input, setInput] = useState('');
   const [typers, setTypers] = useState([]);
   const [dmTyping, setDmTyping] = useState({}); // { [peer]: bool }
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sidebarTab, setSidebarTab] = useState('rooms'); // 'rooms' | 'chats' | 'friends' | 'calls'
+  const [mainTab, setMainTab] = useState('home'); // 'home' | 'messages' | 'rooms' | 'search' | 'profile'
+  const [msgFolder, setMsgFolder] = useState('chats'); // 'chats' | 'calls'
+  const [inConversation, setInConversation] = useState(false); // mobile full-screen active chat
   const [dmThreads, setDmThreads] = useState([]);
   const [chatSearch, setChatSearch] = useState('');
   const [myPosts, setMyPosts] = useState([]);
   const [loadingMyPosts, setLoadingMyPosts] = useState(false);
+  const [notifications, setNotifications] = useState([]);
+  const [unreadNotifs, setUnreadNotifs] = useState(0);
+  const [showNotifications, setShowNotifications] = useState(false);
+  const [notifPop, setNotifPop] = useState(null);
+  const notifPopTimerRef = useRef(null);
+  const swipeStartRef = useRef(null);
   const [showEmoji, setShowEmoji] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [toast, setToast] = useState('');
@@ -457,27 +466,19 @@ export default function ChatRoom({
   const [msgSearch, setMsgSearch] = useState('');
   const [msgTypeFilter, setMsgTypeFilter] = useState('all'); // all | text | image | file | voice | encrypted
   const [safeFilterOn, setSafeFilterOn] = useState(true);
-  const [friendSearch, setFriendSearch] = useState('');
-  const [friendOnlineOnly, setFriendOnlineOnly] = useState(false);
 
-  // Modals: Add Friend & Create Room
-  const [showAddFriend, setShowAddFriend] = useState(false);
-  const [userSearchQ, setUserSearchQ] = useState('');
-  const [userSearchResults, setUserSearchResults] = useState([]);
+  // Modals: Create Room
   const [showNewRoom, setShowNewRoom] = useState(false);
   const [newRoomName, setNewRoomName] = useState('');
   const [newRoomPrivate, setNewRoomPrivate] = useState(false);
 
-  // User Panel & Profile Viewing
-  const [showUserPanel, setShowUserPanel] = useState(false);
-  const [userPanelTab, setUserPanelTab] = useState('profile'); // 'profile' | 'password' | 'sessions' | 'alerts'
+  // Profile & Account fields (used by ProfilePage)
   const [profileName, setProfileName] = useState(currentUser.name || currentUser.username);
   const [profileBio, setProfileBio] = useState(currentUser.bio || '');
   const [profileStatus, setProfileStatus] = useState(currentUser.statusText || 'Available');
   const [profileGender, setProfileGender] = useState(currentUser.gender || 'Prefer not to say');
   const [profileDob, setProfileDob] = useState(currentUser.dob || '');
   const [profileAvatar, setProfileAvatar] = useState(currentUser.avatarUrl || null);
-  const [savingProfile, setSavingProfile] = useState(false);
 
   // Sessions & Email Alerts state
   const [sessions, setSessions] = useState([]);
@@ -497,7 +498,6 @@ export default function ChatRoom({
 
   // View Other User Profile Modal
   const [viewProfileData, setViewProfileData] = useState(null); // { profile, posts }
-  const avatarInputRef = useRef(null);
 
   const bottomRef = useRef(null);
   const messagesScrollRef = useRef(null);
@@ -757,8 +757,17 @@ export default function ChatRoom({
         if (!d?.call?.id) return;
         setCallLogs((prev) => [d.call, ...prev.filter((c) => c.id !== d.call.id)].slice(0, 120));
       }),
+      socket.on('NOTIFICATION', (d) => {
+        if (!d?.notification?.id) return;
+        setNotifications((prev) => [d.notification, ...prev.filter((n) => n.id !== d.notification.id)].slice(0, 60));
+        if (typeof d.unreadCount === 'number') setUnreadNotifs(d.unreadCount);
+        else setUnreadNotifs((c) => c + 1);
+        setNotifPop(d.notification);
+        clearTimeout(notifPopTimerRef.current);
+        notifPopTimerRef.current = setTimeout(() => setNotifPop(null), 4200);
+      }),
       socket.on('POSTS_UPDATE', () => {
-        // Keep open profile modal & User Panel My Posts live with reactions/comments!
+        // Keep open profile modal & Profile My Posts live with reactions/comments!
         setViewProfileData((prev) => {
           if (!prev?.profile?.username) return prev;
           const targetU = prev.profile.username;
@@ -776,6 +785,41 @@ export default function ChatRoom({
     ];
     return () => offs.forEach((o) => o());
   }, [room, username, token, decryptDmItem, decryptRoomItem, onSwitchRoom, showToast]);
+
+  // Load notifications (reactions, comments, friend requests, login alerts)
+  const fetchNotifications = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/notifications', { token });
+      setNotifications(res.notifications || []);
+      setUnreadNotifs(res.unreadCount || 0);
+    } catch {}
+  }, [token]);
+
+  const markNotifRead = async (id) => {
+    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+    setUnreadNotifs((c) => Math.max(0, c - 1));
+    try {
+      const res = await apiFetch(`/api/notifications/${encodeURIComponent(id)}/read`, { method: 'POST', token });
+      if (typeof res.unreadCount === 'number') setUnreadNotifs(res.unreadCount);
+    } catch {}
+  };
+
+  const markAllNotifsRead = async () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    setUnreadNotifs(0);
+    try {
+      await apiFetch('/api/notifications/read-all', { method: 'POST', token });
+    } catch {}
+  };
+
+  const clearAllNotifs = async () => {
+    setNotifications([]);
+    setUnreadNotifs(0);
+    try {
+      await apiFetch('/api/notifications', { method: 'DELETE', token });
+      showToast('Notifications cleared');
+    } catch {}
+  };
 
   // Load separate DM threads list (sorted newest message first!)
   const fetchDmThreads = useCallback(async () => {
@@ -835,7 +879,57 @@ export default function ChatRoom({
   useEffect(() => {
     fetchCallLogs();
     fetchDmThreads();
-  }, [fetchCallLogs, fetchDmThreads]);
+    fetchNotifications();
+    fetchMyPosts();
+  }, [fetchCallLogs, fetchDmThreads, fetchNotifications, fetchMyPosts]);
+
+  // Switch top-level Instagram-style slides cleanly
+  const goToTab = useCallback((tab) => {
+    setMainTab(tab);
+    setInConversation(false);
+    setShowFilterBar(false);
+    if (tab === 'messages') {
+      fetchDmThreads();
+      fetchCallLogs();
+    } else if (tab === 'profile') {
+      fetchMyPosts();
+    }
+  }, [fetchDmThreads, fetchCallLogs, fetchMyPosts]);
+
+  // Horizontal touch-swipe between the 5 main slides (mobile)
+  const MAIN_TABS_ORDER = ['home', 'messages', 'rooms', 'search', 'profile'];
+  const handleSwipeStart = (e) => {
+    if (inConversation || showNotifications || viewProfileData || showNewRoom) {
+      swipeStartRef.current = null;
+      return;
+    }
+    const target = e.target;
+    if (target && target.closest && target.closest('input, textarea, select, .hl-strip-cards, .filter-chip-row, .post-react-wrap, .react-popover')) {
+      swipeStartRef.current = null;
+      return;
+    }
+    const touch = e.touches?.[0];
+    if (!touch) return;
+    swipeStartRef.current = { x: touch.clientX, y: touch.clientY, t: Date.now() };
+  };
+
+  const handleSwipeEnd = (e) => {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start) return;
+    const touch = e.changedTouches?.[0];
+    if (!touch) return;
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const dt = Date.now() - start.t;
+    if (dt > 600 || Math.abs(dx) < 68 || Math.abs(dx) < Math.abs(dy) * 1.65) return;
+    const idx = MAIN_TABS_ORDER.indexOf(mainTab);
+    if (dx < 0 && idx < MAIN_TABS_ORDER.length - 1) {
+      goToTab(MAIN_TABS_ORDER[idx + 1]);
+    } else if (dx > 0 && idx > 0) {
+      goToTab(MAIN_TABS_ORDER[idx - 1]);
+    }
+  };
 
   const clearCallHistory = async () => {
     try {
@@ -857,7 +951,10 @@ export default function ChatRoom({
   // Load full persistent DM history when opening a friend chat (survives unlimited logouts/logins!)
   const openDmWithFriend = async (friendObj) => {
     const peer = friendObj.username;
+    setMainTab('messages');
+    setMsgFolder('chats');
     setActiveChat({ type: 'dm', peer });
+    setInConversation(true);
     setUnreadDms((prev) => ({ ...prev, [peer]: 0 }));
     setDmThreads((prev) => prev.map((t) => (t.peer === peer ? { ...t, unreadCount: 0 } : t)));
     setReplyTo(null);
@@ -901,7 +998,9 @@ export default function ChatRoom({
   };
 
   const openRoomChat = (roomName) => {
+    setMainTab('rooms');
     setActiveChat({ type: 'room', name: roomName });
+    setInConversation(true);
     setReplyTo(null);
     setEditingMsg(null);
     setSelectMode(false);
@@ -911,19 +1010,6 @@ export default function ChatRoom({
       onSwitchRoom(roomName);
     }
   };
-
-  // Search users for Add Friend modal
-  useEffect(() => {
-    if (!showAddFriend) return;
-    let active = true;
-    (async () => {
-      try {
-        const res = await apiFetch(`/api/users/search?q=${encodeURIComponent(userSearchQ)}`, { token });
-        if (active) setUserSearchResults(res.users || []);
-      } catch {}
-    })();
-    return () => { active = false; };
-  }, [showAddFriend, userSearchQ, token, friends, incomingReqs, outgoingReqs]);
 
   const handleMessagesScroll = () => {
     const el = messagesScrollRef.current;
@@ -1477,8 +1563,7 @@ export default function ChatRoom({
   const openUserProfile = async (targetUsername) => {
     if (!targetUsername) return;
     if (targetUsername === username) {
-      setUserPanelTab('profile');
-      setShowUserPanel(true);
+      goToTab('profile');
       return;
     }
     try {
@@ -1635,15 +1720,6 @@ export default function ChatRoom({
     return rawMessages.filter((m) => idSet.has(m.id));
   }, [rawMessages, selectedIds]);
 
-  const filteredFriends = friends.filter((f) => {
-    if (friendOnlineOnly && !f.online) return false;
-    if (friendSearch.trim()) {
-      const q = friendSearch.trim().toLowerCase();
-      return f.username.toLowerCase().includes(q) || (f.name || '').toLowerCase().includes(q);
-    }
-    return true;
-  });
-
   // Chats list: sorted strictly by latest message timestamp descending
   const sortedChatThreads = useMemo(() => {
     const friendByName = new Map(friends.map((f) => [f.username, f]));
@@ -1682,6 +1758,8 @@ export default function ChatRoom({
     : typers.filter((t) => t !== username);
 
   const totalUnreadDms = Object.values(unreadDms).reduce((a, b) => a + b, 0);
+  const totalNotifBadge = Math.max(unreadNotifs, incomingReqs.length);
+  const showActiveConversation = inConversation || (mainTab === 'messages' || mainTab === 'rooms');
 
   return (
     <div className="chatroom">
@@ -1784,58 +1862,49 @@ export default function ChatRoom({
 
       {toast && <div className="chat-toast">{toast}</div>}
 
-      {/* Add Friend Modal */}
-      {showAddFriend && (
-        <div className="modal-backdrop" onClick={() => setShowAddFriend(false)}>
-          <div className="modal-card modal-wide" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-hdr">
-              <h3 className="icon-chip"><IcoUserPlus size={16} /> Find Users &amp; Add Friend</h3>
-              <button className="modal-close" onClick={() => setShowAddFriend(false)}><IcoX size={15} /></button>
-            </div>
-            <input
-              className="modal-input"
-              placeholder="Search by full name, username, or Gmail..."
-              value={userSearchQ}
-              onChange={(e) => setUserSearchQ(e.target.value)}
-              autoFocus
-            />
-            <div className="modal-list">
-              {userSearchResults.map((u) => (
-                <div key={u.username} className="modal-user-row">
-                  <div style={{ cursor: 'pointer' }} onClick={() => { setShowAddFriend(false); openUserProfile(u.username); }}>
-                    <Avatar name={u.username} size={34} src={u.avatarUrl} />
-                  </div>
-                  <div className="modal-user-info" style={{ cursor: 'pointer' }} onClick={() => { setShowAddFriend(false); openUserProfile(u.username); }}>
-                    <span className="modal-uname">{u.name || u.username} <span className="muted-txt">@{u.username}</span></span>
-                    <span className={`modal-status ${u.online ? 'on' : ''}`}>
-                      {u.online ? 'Online' : 'Offline'}{u.bio ? ` · ${u.bio.slice(0, 32)}` : ''}
-                    </span>
-                  </div>
-                  {u.isFriend ? (
-                    <button
-                      className="btn-sm green"
-                      onClick={() => { setShowAddFriend(false); openUserProfile(u.username); }}
-                    >
-                      Profile
-                    </button>
-                  ) : u.requestedMe ? (
-                    <button className="btn-sm green" onClick={() => socket.send({ type: 'FRIEND_ACCEPT', target: u.username })}>
-                      Accept
-                    </button>
-                  ) : u.requestedByMe ? (
-                    <span className="badge-pending">Requested</span>
-                  ) : (
-                    <button className="btn-sm cyan icon-chip" onClick={() => socket.send({ type: 'FRIEND_REQUEST', target: u.username })}>
-                      <IcoUserPlus size={13} /> Add
-                    </button>
-                  )}
-                </div>
-              ))}
-              {userSearchResults.length === 0 && <p className="modal-empty">No verified users found.</p>}
-            </div>
+      {/* Live Notification Pop Banner (reactions, comments, friend requests, logins) */}
+      {notifPop && (
+        <div
+          className="ntf-pop-banner"
+          role="status"
+          onClick={() => {
+            setNotifPop(null);
+            setShowNotifications(true);
+          }}
+        >
+          <span className="ntf-pop-ico">
+            {notifPop.type === 'login' ? <IcoLaptop size={15} /> : <IcoBell size={15} />}
+          </span>
+          <div className="ntf-pop-body">
+            <strong>{notifPop.type === 'login' ? 'Security Alert' : 'Notification'}</strong>
+            <span>{notifPop.message}</span>
           </div>
+          <button
+            type="button"
+            className="ntf-pop-close"
+            onClick={(e) => { e.stopPropagation(); setNotifPop(null); }}
+            title="Dismiss"
+          >
+            <IcoX size={13} />
+          </button>
         </div>
       )}
+
+      {/* Notifications Sheet / Drawer */}
+      <NotificationsPanel
+        open={showNotifications}
+        notifications={notifications}
+        unreadCount={unreadNotifs}
+        incomingReqs={incomingReqs}
+        onClose={() => setShowNotifications(false)}
+        onMarkRead={markNotifRead}
+        onMarkAllRead={markAllNotifsRead}
+        onClearAll={clearAllNotifs}
+        onAcceptFriend={(target) => socket.send({ type: 'FRIEND_ACCEPT', target })}
+        onDeclineFriend={(target) => socket.send({ type: 'FRIEND_REJECT', target })}
+        onOpenProfile={openUserProfile}
+        onOpenFeed={() => goToTab('home')}
+      />
 
       {/* New Room Modal */}
       {showNewRoom && (
@@ -1892,8 +1961,7 @@ export default function ChatRoom({
                   className="btn-sm cyan icon-chip"
                   onClick={() => {
                     setViewProfileData(null);
-                    setUserPanelTab('profile');
-                    setShowUserPanel(true);
+                    goToTab('profile');
                   }}
                 >
                   <IcoEdit size={13} /> Edit Profile
@@ -1986,929 +2054,873 @@ export default function ChatRoom({
         </div>
       )}
 
-      {/* User Panel Modal (Profile + Posts + Change Password + Sessions + Alerts) */}
-      {showUserPanel && (
-        <div className="modal-backdrop" onClick={() => setShowUserPanel(false)}>
-          <div className="modal-card modal-wide" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-hdr">
-              <h3 className="icon-chip"><IcoUser size={16} /> User Panel</h3>
-              <button className="modal-close" onClick={() => setShowUserPanel(false)}><IcoX size={15} /></button>
-            </div>
-
-            <div className="user-panel-tabs five-tabs">
-              <button className={`s-tab ${userPanelTab === 'profile' ? 'active' : ''}`} onClick={() => setUserPanelTab('profile')}>
-                <IcoUser size={12} /> Profile
-              </button>
-              <button className={`s-tab ${userPanelTab === 'posts' ? 'active' : ''}`} onClick={() => { setUserPanelTab('posts'); fetchMyPosts(); }}>
-                <IcoStar size={12} /> Posts
-              </button>
-              <button className={`s-tab ${userPanelTab === 'password' ? 'active' : ''}`} onClick={() => { setUserPanelTab('password'); setPassErr(''); setPassMsg(''); }}>
-                <IcoLock size={12} /> Password
-              </button>
-              <button className={`s-tab ${userPanelTab === 'sessions' ? 'active' : ''}`} onClick={() => { setUserPanelTab('sessions'); loadSessions(); }}>
-                <IcoLaptop size={12} /> Sessions
-              </button>
-              <button className={`s-tab ${userPanelTab === 'alerts' ? 'active' : ''}`} onClick={() => setUserPanelTab('alerts')}>
-                <IcoBell size={12} /> Alerts
-              </button>
-            </div>
-
-            {userPanelTab === 'profile' && (
-              <>
-                <div className="user-panel-top">
-                  <div style={{ position: 'relative', cursor: 'pointer' }} onClick={() => avatarInputRef.current?.click()} title="Click to change avatar">
-                    <Avatar name={username} size={54} src={profileAvatar} />
-                    <input ref={avatarInputRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={handleAvatarChange} />
-                  </div>
-                  <div>
-                    <div className="modal-uname">{profileName || username} <span className="muted-txt">@{username}</span></div>
-                    <div className="modal-status on">
-                      {currentUser.emailVerified !== false ? 'Gmail Verified' : 'Unverified'} · {friends.length} Friends
-                    </div>
-                    <div style={{ fontSize: 11, color: '#949eb0', marginTop: 2 }}>{currentUser.email || ''}</div>
-                  </div>
-                </div>
-                <div className="e2ee-key-box">
-                  <span className="icon-chip"><IcoKey size={13} /> E2EE Identity Key:</span>
-                  <code>{keyBundle?.publicKeyJwk?.x ? `${keyBundle.publicKeyJwk.x.slice(0, 18)}...` : 'Active'}</code>
-                </div>
-                <form
-                  className="modal-form"
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    setSavingProfile(true);
-                    try {
-                      await apiFetch('/api/auth/profile', {
-                        method: 'PUT',
-                        token,
-                        body: {
-                          name: profileName,
-                          bio: profileBio,
-                          statusText: profileStatus,
-                          gender: profileGender,
-                          dob: profileDob,
-                          avatarUrl: profileAvatar,
-                        },
-                      });
-                      showToast('Profile saved & email alert sent');
-                      setShowUserPanel(false);
-                    } catch (err) {
-                      alert(err.message);
-                    } finally {
-                      setSavingProfile(false);
-                    }
-                  }}
-                >
-                  <div className="field-row-2">
-                    <div>
-                      <label className="field-label">Full Name</label>
-                      <input className="modal-input" style={{ marginBottom: 0, marginTop: 4 }} value={profileName} onChange={(e) => setProfileName(e.target.value)} maxLength={50} />
-                    </div>
-                    <div>
-                      <label className="field-label">Status</label>
-                      <input className="modal-input" style={{ marginBottom: 0, marginTop: 4 }} value={profileStatus} onChange={(e) => setProfileStatus(e.target.value)} maxLength={40} />
-                    </div>
-                  </div>
-                  <div className="field-row-2">
-                    <div>
-                      <label className="field-label">Date of Birth</label>
-                      <input type="date" className="modal-input" style={{ marginBottom: 0, marginTop: 4 }} value={profileDob} onChange={(e) => setProfileDob(e.target.value)} />
-                    </div>
-                    <div>
-                      <label className="field-label">Gender</label>
-                      <select className="modal-input" style={{ marginBottom: 0, marginTop: 4 }} value={profileGender} onChange={(e) => setProfileGender(e.target.value)}>
-                        {['Male', 'Female', 'Other', 'Prefer not to say'].map((g) => (
-                          <option key={g} value={g} style={{ background: '#111318', color: '#e8eaf0' }}>{g}</option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="field-label">Bio</label>
-                    <textarea
-                      className="modal-input"
-                      style={{ marginBottom: 0, marginTop: 4, resize: 'vertical' }}
-                      rows={2}
-                      value={profileBio}
-                      onChange={(e) => setProfileBio(e.target.value)}
-                      placeholder="Write your bio..."
-                      maxLength={300}
-                    />
-                  </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button type="submit" className="btn-primary-full" style={{ flex: 1 }} disabled={savingProfile}>
-                      {savingProfile ? 'Saving...' : 'Save Profile'}
-                    </button>
-                    <button type="button" className="leave-btn" onClick={onLogout}>Logout</button>
-                  </div>
-                </form>
-              </>
-            )}
-
-            {userPanelTab === 'posts' && (
-              <div className="modal-form">
-                <PostComposer
-                  compact
-                  token={token}
-                  showToast={showToast}
-                  placeholder="Share an update with your friends…"
-                  onCreated={(post) => {
-                    if (!post) return;
-                    setMyPosts((prev) => [post, ...prev.filter((x) => x.id !== post.id)]);
-                  }}
-                />
-                <div className="profile-mini-posts" style={{ maxHeight: 320 }}>
-                  {loadingMyPosts ? (
-                    <p className="modal-empty">Loading your posts…</p>
-                  ) : myPosts.length === 0 ? (
-                    <p className="modal-empty">You haven&apos;t posted anything yet.</p>
-                  ) : (
-                    myPosts.map((p) => (
-                      <PostCard
-                        key={p.id}
-                        compact
-                        post={p}
-                        token={token}
-                        currentUser={currentUser}
-                        onOpenProfile={(u) => { setShowUserPanel(false); openUserProfile(u); }}
-                        showToast={showToast}
-                        onUpdated={(updated) => setMyPosts((prev) => prev.map((x) => (x.id === updated.id ? updated : x)))}
-                        onDeleted={(id) => setMyPosts((prev) => prev.filter((x) => x.id !== id))}
-                      />
-                    ))
-                  )}
-                </div>
-              </div>
-            )}
-
-            {userPanelTab === 'password' && (
-              <form className="modal-form" onSubmit={handleChangePassword}>
-                <p style={{ fontSize: 12, color: '#949eb0' }}>
-                  Password change hone par aapke Gmail (<strong>{currentUser.email || ''}</strong>) par security alert + <strong>&quot;If not you, click here to reset&quot;</strong> link jayega aur baaki devices logout ho jayenge.
-                </p>
-                <label className="field-label">Current Password</label>
-                <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={curPass} onChange={(e) => setCurPass(e.target.value)} placeholder="Current password" />
-                <label className="field-label">New Password</label>
-                <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="Min 6 characters" />
-                <label className="field-label">Re-enter New Password</label>
-                <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={confirmNewPass} onChange={(e) => setConfirmNewPass(e.target.value)} placeholder="Confirm new password" />
-                {passErr && <p className="field-error">{passErr}</p>}
-                {passMsg && <p className="field-info">{passMsg}</p>}
-                <button type="submit" className="btn-primary-full" disabled={savingPass}>
-                  {savingPass ? 'Updating...' : 'Update Password & Send Alert'}
-                </button>
-              </form>
-            )}
-
-            {userPanelTab === 'sessions' && (
-              <div className="modal-form">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <span style={{ fontSize: 12, color: '#949eb0' }}>Active logged-in devices ({sessions.length})</span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button type="button" className="f-chip icon-chip" onClick={loadSessions}>
-                      <IcoRefresh size={12} /> Refresh
-                    </button>
-                    {sessions.length > 1 && (
-                      <button type="button" className="btn-sm warn-btn" onClick={handleRevokeOtherSessions}>
-                        Logout All Others
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {loadingSessions ? (
-                  <p className="modal-empty">Loading sessions...</p>
-                ) : sessions.length === 0 ? (
-                  <p className="modal-empty">No tracked sessions found.</p>
-                ) : (
-                  <div className="sessions-list">
-                    {sessions.map((s) => (
-                      <div key={s.sid} className={`session-row ${s.isCurrent ? 'current' : ''}`}>
-                        <div className="session-meta">
-                          <div className="session-device">
-                            <IcoLaptop size={14} /> {s.device || 'Browser'}
-                            {s.isCurrent && <span className="session-curr-badge">This Device</span>}
-                          </div>
-                          <div className="session-sub">
-                            IP: {s.ip} · Active: {new Date(s.lastActiveAt).toLocaleString()}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className="tbl-btn danger"
-                          onClick={() => handleRevokeSession(s.sid)}
-                        >
-                          {s.isCurrent ? 'Logout' : 'Revoke'}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {userPanelTab === 'alerts' && (
-              <div className="modal-form">
-                <p style={{ fontSize: 12, color: '#949eb0' }}>
-                  Gmail alerts sent to: <strong>{currentUser.email || '—'}</strong>
-                </p>
-                <label className="alert-pref-row">
-                  <input type="checkbox" checked disabled />
-                  <div>
-                    <strong>Security &amp; Password Alerts</strong>
-                    <span>Password change + reset link, account bans/role updates (always ON)</span>
-                  </div>
-                </label>
-                <label className="alert-pref-row">
-                  <input
-                    type="checkbox"
-                    checked={emailPrefs.friends !== false}
-                    disabled={savingPrefs}
-                    onChange={(e) => handleSaveEmailPrefs({ ...emailPrefs, friends: e.target.checked })}
-                  />
-                  <div>
-                    <strong>Friend Requests &amp; Accepts</strong>
-                    <span>Email jab koi friend request bheje ya accept kare</span>
-                  </div>
-                </label>
-                <label className="alert-pref-row">
-                  <input
-                    type="checkbox"
-                    checked={emailPrefs.messages !== false}
-                    disabled={savingPrefs}
-                    onChange={(e) => handleSaveEmailPrefs({ ...emailPrefs, messages: e.target.checked })}
-                  />
-                  <div>
-                    <strong>Private Encrypted Messages (DMs)</strong>
-                    <span>Max 1 email per 5 min per sender (message content kabhi email me nahi jaata)</span>
-                  </div>
-                </label>
-                <label className="alert-pref-row">
-                  <input
-                    type="checkbox"
-                    checked={emailPrefs.profile !== false}
-                    disabled={savingPrefs}
-                    onChange={(e) => handleSaveEmailPrefs({ ...emailPrefs, profile: e.target.checked })}
-                  />
-                  <div>
-                    <strong>Profile Updates</strong>
-                    <span>Email jab aapka naam, bio, status, DOB, gender, ya avatar change ho</span>
-                  </div>
-                </label>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Header */}
-      <header className="chat-header">
-        <div className="chat-header-left">
-          <button className="icon-btn" onClick={() => setSidebarOpen((v) => !v)} title="Toggle sidebar">
-            <IcoMenu size={17} />
-          </button>
-          <div className="room-info">
-            {activeChat.type === 'posts' ? (
-              <>
-                <span className="e2ee-pill icon-chip"><IcoStar size={11} filled /><span className="e2ee-pill-text">Feed</span></span>
-                <span className="room-name">Posts &amp; Highlights</span>
-              </>
-            ) : activeChat.type === 'dm' ? (
-              <>
-                <span className="e2ee-pill icon-chip"><IcoLock size={11} /><span className="e2ee-pill-text">E2EE Private</span></span>
-                <span className="room-name" style={{ cursor: 'pointer' }} onClick={() => openUserProfile(activeChat.peer)}>
-                  @{activeChat.peer}
-                </span>
-              </>
-            ) : (
-              <>
-                <span className="room-hash"><IcoHash size={14} /></span>
-                <span className="room-name">{room}</span>
-                {isPrivateRoom && <span className="e2ee-pill icon-chip"><IcoLock size={11} /><span className="e2ee-pill-text">Encrypted</span></span>}
-              </>
-            )}
-          </div>
-        </div>
-
-        <div className="chat-header-right">
-          <button
-            className={`hdr-filter-btn hdr-desktop-only icon-chip ${activeChat.type === 'posts' ? 'active' : ''}`}
-            onClick={() => setActiveChat((prev) => (prev.type === 'posts' ? { type: 'room', name: room } : { type: 'posts' }))}
-            title="Posts & Highlights"
-          >
-            <IcoStar size={13} /> Posts
-          </button>
-          <button
-            className="hdr-filter-btn hdr-desktop-only icon-chip"
-            onClick={() => setShowAddFriend(true)}
-            title="Search & Find Users"
-          >
-            <IcoUsers size={13} /> Find
-          </button>
-          {activeChat.type !== 'posts' && (
-            <button
-              className={`hdr-filter-btn hdr-desktop-only icon-chip ${showFilterBar ? 'active' : ''}`}
-              onClick={() => setShowFilterBar((v) => !v)}
-              title="Search & Filter Messages"
-            >
-              <IcoSearch size={13} /> Filter
-            </button>
-          )}
-          {activeChat.type === 'room' && (
-            <span className="online-badge hdr-desktop-only"><span className="online-dot" />{roomUsers.length}</span>
-          )}
-          <button
-            className="hdr-call-btn voice"
-            onClick={handleVoiceCall}
-            title="Friends-only Voice call"
-          >
-            <IcoPhone size={15} />
-          </button>
-          <button
-            className="hdr-call-btn video"
-            onClick={handleVideoCall}
-            title="Friends-only Video call"
-          >
-            <IcoVideo size={15} />
-          </button>
-          <button className="hdr-filter-btn hdr-desktop-only icon-chip" onClick={() => { setUserPanelTab('profile'); setShowUserPanel(true); }} title="User Panel & Profile">
-            <IcoUser size={13} /> Profile
-          </button>
-          {currentUser.role === 'admin' && (
-            <button className="hdr-admin-btn hdr-desktop-only icon-chip" onClick={onOpenAdmin} title="Open Admin Panel">
-              <IcoShield size={13} /> Admin
-            </button>
-          )}
-          <button className="leave-btn hdr-desktop-only" onClick={onLogout} title="Logout">Logout</button>
-
-          {/* Mobile ⋮ overflow menu */}
-          <div className="hdr-mobile-more-wrap" ref={moreMenuRef}>
-            <button
-              className="icon-btn"
-              onClick={() => setShowMoreMenu((v) => !v)}
-              title="More options"
-            >
-              <IcoMoreVertical size={18} />
-            </button>
-            {showMoreMenu && (
-              <div className="hdr-more-menu">
-                <button
-                  className={`hdr-more-item icon-chip ${activeChat.type === 'posts' ? 'active' : ''}`}
-                  onClick={() => { setShowMoreMenu(false); setActiveChat((prev) => (prev.type === 'posts' ? { type: 'room', name: room } : { type: 'posts' })); }}
-                >
-                  <IcoStar size={14} /> Posts &amp; Highlights
-                </button>
-                <button
-                  className="hdr-more-item icon-chip"
-                  onClick={() => { setShowMoreMenu(false); setShowAddFriend(true); }}
-                >
-                  <IcoUserPlus size={14} /> Find &amp; Add Friend
-                </button>
-                {activeChat.type !== 'posts' && (
-                  <button
-                    className={`hdr-more-item icon-chip ${showFilterBar ? 'active' : ''}`}
-                    onClick={() => { setShowMoreMenu(false); setShowFilterBar((v) => !v); }}
-                  >
-                    <IcoSearch size={14} /> Search &amp; Filter
-                  </button>
-                )}
-                <button
-                  className="hdr-more-item icon-chip"
-                  onClick={() => { setShowMoreMenu(false); setSidebarOpen(true); setSidebarTab('chats'); fetchDmThreads(); }}
-                >
-                  <IcoMessage size={14} /> Messages
-                </button>
-                <button
-                  className="hdr-more-item icon-chip"
-                  onClick={() => { setShowMoreMenu(false); setSidebarOpen(true); setSidebarTab('calls'); fetchCallLogs(); }}
-                >
-                  <IcoPhone size={14} /> Calls &amp; History
-                </button>
-                <button
-                  className="hdr-more-item icon-chip"
-                  onClick={() => { setShowMoreMenu(false); setUserPanelTab('profile'); setShowUserPanel(true); }}
-                >
-                  <IcoUser size={14} /> Profile &amp; Settings
-                </button>
-                {currentUser.role === 'admin' && (
-                  <button
-                    className="hdr-more-item admin icon-chip"
-                    onClick={() => { setShowMoreMenu(false); onOpenAdmin(); }}
-                  >
-                    <IcoShield size={14} /> Admin Panel
-                  </button>
-                )}
-                <div className="hdr-more-sep" />
-                <button
-                  className="hdr-more-item danger icon-chip"
-                  onClick={() => { setShowMoreMenu(false); onLogout(); }}
-                >
-                  <IcoLogOut size={14} /> Logout
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      </header>
-
-      {/* Message Filter Bar */}
-      {showFilterBar && (
-        <div className="filter-bar">
-          <input
-            className="filter-search-input"
-            placeholder="Search messages, senders, filenames..."
-            value={msgSearch}
-            onChange={(e) => setMsgSearch(e.target.value)}
-          />
-          <div className="filter-chip-row">
-            {[
-              ['all', 'All'],
-              ['text', 'Text'],
-              ['image', 'Images'],
-              ['file', 'Files'],
-              ['voice', 'Voice'],
-              ['encrypted', 'Encrypted'],
-              ['starred', 'Starred'],
-            ].map(([k, lbl]) => (
-              <button
-                key={k}
-                className={`f-chip icon-chip ${msgTypeFilter === k ? 'active' : ''}`}
-                onClick={() => setMsgTypeFilter(k)}
-              >
-                {k === 'encrypted' && <IcoLock size={11} />}
-                {k === 'starred' && <IcoStar size={11} />}
-                {lbl}
-              </button>
-            ))}
-            <button
-              className={`f-chip icon-chip ${safeFilterOn ? 'active-green' : ''}`}
-              onClick={() => setSafeFilterOn((v) => !v)}
-              title="Toggle profanity/blocked-word masking"
-            >
-              <IcoShield size={11} /> Safe Filter: {safeFilterOn ? 'ON' : 'OFF'}
-            </button>
-            {(msgSearch || msgTypeFilter !== 'all') && (
-              <button className="f-chip" onClick={() => { setMsgSearch(''); setMsgTypeFilter('all'); }}>
-                Clear
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Body */}
-      <div className="chat-body">
-        <aside className={`chat-sidebar ${sidebarOpen ? 'open' : 'closed'}`}>
-          <div className="sidebar-user-card clickable" onClick={() => { setUserPanelTab('profile'); setShowUserPanel(true); }} title="Open User Panel">
-            <Avatar name={username} size={30} src={profileAvatar} />
-            <div className="sidebar-user-meta">
-              <span className="sidebar-uname">{username}</span>
-              <span className="sidebar-urole icon-chip">
-                {currentUser.role === 'admin' ? <><IcoShield size={10} /> Admin</> : profileStatus}
-              </span>
-            </div>
+      {/* App Shell: Desktop left rail + Content stack (Header + Slides/Chat + Mobile Bottom Nav) */}
+      <div className="app-shell">
+        {/* Desktop Left Vertical Rail */}
+        <nav className="nav-rail" aria-label="Primary navigation">
+          <div className="nav-rail-brand" onClick={() => goToTab('home')} title="KRCC">
+            K
           </div>
 
-          <div className="sidebar-tabs four-tabs">
-            <button className={`s-tab ${sidebarTab === 'rooms' ? 'active' : ''}`} onClick={() => setSidebarTab('rooms')}>
-              Rooms
-            </button>
-            <button className={`s-tab ${sidebarTab === 'chats' ? 'active' : ''}`} onClick={() => { setSidebarTab('chats'); fetchDmThreads(); }}>
-              Chats {totalUnreadDms > 0 && <span className="s-badge">{totalUnreadDms}</span>}
-            </button>
-            <button className={`s-tab ${sidebarTab === 'friends' ? 'active' : ''}`} onClick={() => setSidebarTab('friends')}>
-              Friends {incomingReqs.length > 0 && <span className="s-badge">{incomingReqs.length}</span>}
-            </button>
-            <button className={`s-tab ${sidebarTab === 'calls' ? 'active' : ''}`} onClick={() => { setSidebarTab('calls'); fetchCallLogs(); }}>
-              Calls
-            </button>
-          </div>
-
-          {sidebarTab === 'calls' ? (
-            <CallsHistoryTab
-              calls={callLogs}
-              myUsername={username}
-              friends={friends}
-              onCallBack={(target, type) => startCall(target, type)}
-              onDeleteOne={deleteOneCallLog}
-              onClearAll={clearCallHistory}
-              onOpenProfile={openUserProfile}
-              onOpenAddFriend={() => setShowAddFriend(true)}
-            />
-          ) : sidebarTab === 'chats' ? (
-            <div className="sidebar-scroll">
-              <div className="sidebar-title-row">
-                <span className="sidebar-title">Messages ({sortedChatThreads.length})</span>
-                <button className="mini-add-btn" onClick={() => setSidebarTab('friends')} title="Message a friend">New</button>
-              </div>
-              <div className="friend-filter-box">
-                <input
-                  className="friend-search-inp"
-                  placeholder="Search conversations..."
-                  value={chatSearch}
-                  onChange={(e) => setChatSearch(e.target.value)}
-                />
-              </div>
-              {sortedChatThreads.map((t) => {
-                const isMine = t.lastSender === username;
-                let preview = 'Encrypted message';
-                if (t.lastDeletedForAll) preview = 'Message deleted';
-                else if (t.lastIsVoice) preview = 'Voice note';
-                else if (t.lastFileType && t.lastFileType.startsWith('image/')) preview = 'Photo';
-                else if (t.lastFileName) preview = t.lastFileName;
-                const previewText = t.lastDeletedForAll ? preview : `${isMine ? 'You: ' : ''}${preview}`;
-                return (
-                  <div
-                    key={t.peer}
-                    className={`chat-thread-row ${activeChat.type === 'dm' && activeChat.peer === t.peer ? 'active' : ''}`}
-                    onClick={() => openDmWithFriend({ username: t.peer, publicKey: t.publicKey })}
-                  >
-                    <div className="chat-thread-av">
-                      <Avatar name={t.peer} size={34} src={t.avatarUrl} />
-                      <span className={`chat-thread-dot ${t.online ? 'on' : ''}`} />
-                    </div>
-                    <div className="chat-thread-meta">
-                      <div className="chat-thread-top">
-                        <span className="chat-thread-name">{t.name || t.peer}</span>
-                        <span className="chat-thread-time">{fmtThreadTime(t.lastTimestamp)}</span>
-                      </div>
-                      <div className="chat-thread-bottom">
-                        <span className="chat-thread-preview icon-chip">
-                          {!t.lastDeletedForAll && t.lastIsVoice && <IcoMic size={11} />}
-                          {!t.lastDeletedForAll && t.lastFileType && t.lastFileType.startsWith('image/') && <IcoImage size={11} />}
-                          {!t.lastDeletedForAll && t.lastFileName && !(t.lastFileType && t.lastFileType.startsWith('image/')) && !t.lastIsVoice && <IcoFile size={11} />}
-                          {!t.lastDeletedForAll && !t.lastIsVoice && !t.lastFileName && <IcoLock size={10} />}
-                          <span>{previewText}</span>
-                        </span>
-                        {t.unreadCount > 0 && <span className="unread-pill">{t.unreadCount}</span>}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-              {sortedChatThreads.length === 0 && (
-                <div className="sidebar-empty-box">
-                  <p className="sidebar-empty">No conversations yet.</p>
-                  <button className="btn-sm cyan" onClick={() => setSidebarTab('friends')}>
-                    Open Friends
-                  </button>
-                </div>
-              )}
-            </div>
-          ) : sidebarTab === 'rooms' ? (
-            <div className="sidebar-scroll">
-              <div className="sidebar-title-row">
-                <span className="sidebar-title">Channels</span>
-                <button className="mini-add-btn" onClick={() => setShowNewRoom(true)} title="New Room">+</button>
-              </div>
-              {roomsList.map((r) => (
-                <button
-                  key={r.name}
-                  className={`room-nav-item ${activeChat.type === 'room' && room === r.name ? 'active' : ''}`}
-                  onClick={() => openRoomChat(r.name)}
-                >
-                  <span className="icon-chip">{r.isPrivate ? <IcoLock size={13} /> : <IcoHash size={13} />} {r.name}</span>
-                </button>
-              ))}
-
-              <div className="sidebar-title" style={{ marginTop: 12 }}>Members · {roomUsers.length}</div>
-              <div className="user-list">
-                {roomUsers.map((u) => {
-                  const isFriend = friends.some((f) => f.username === u);
-                  const isPending = outgoingReqs.includes(u);
-                  return (
-                    <div key={u} className="user-item">
-                      <Avatar name={u} size={26} />
-                      <span
-                        className="user-name"
-                        style={{ color: getColor(u), cursor: 'pointer' }}
-                        onClick={() => openUserProfile(u)}
-                        title="View profile"
-                      >
-                        {u}{u === username && <span className="you-badge"> you</span>}
-                      </span>
-                      {u !== username && !isFriend && !isPending && (
-                        <button
-                          className="quick-add-btn"
-                          onClick={() => socket.send({ type: 'FRIEND_REQUEST', target: u })}
-                          title={`Add ${u} as friend`}
-                        >
-                          +
-                        </button>
-                      )}
-                      <span className="user-sdot" />
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ) : (
-            <div className="sidebar-scroll">
-              <div className="sidebar-title-row">
-                <span className="sidebar-title">Friends ({friends.length})</span>
-                <button className="mini-add-btn" onClick={() => setShowAddFriend(true)} title="Add Friend">+ Add</button>
-              </div>
-
-              <div className="friend-filter-box">
-                <input
-                  className="friend-search-inp"
-                  placeholder="Filter friends..."
-                  value={friendSearch}
-                  onChange={(e) => setFriendSearch(e.target.value)}
-                />
-                <button
-                  className={`online-only-btn ${friendOnlineOnly ? 'active' : ''}`}
-                  onClick={() => setFriendOnlineOnly((v) => !v)}
-                  title="Show online friends only"
-                >
-                  ●
-                </button>
-              </div>
-
-              {incomingReqs.length > 0 && (
-                <div className="req-box">
-                  <div className="sidebar-title">Requests ({incomingReqs.length})</div>
-                  {incomingReqs.map((reqUser) => (
-                    <div key={reqUser} className="req-item">
-                      <span className="req-name" style={{ cursor: 'pointer' }} onClick={() => openUserProfile(reqUser)}>{reqUser}</span>
-                      <div className="req-actions">
-                        <button className="req-btn acc" onClick={() => socket.send({ type: 'FRIEND_ACCEPT', target: reqUser })} title="Accept"><IcoCheck size={12} strokeWidth={2.5} /></button>
-                        <button className="req-btn rej" onClick={() => socket.send({ type: 'FRIEND_REJECT', target: reqUser })} title="Decline"><IcoX size={12} strokeWidth={2.5} /></button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {filteredFriends.map((f) => (
-                <div
-                  key={f.username}
-                  className="friend-nav-item"
-                  onClick={() => openUserProfile(f.username)}
-                  title={`View @${f.username}'s profile`}
-                >
-                  <div className="chat-thread-av">
-                    <Avatar name={f.username} size={30} src={f.avatarUrl} />
-                    <span className={`chat-thread-dot ${f.online ? 'on' : ''}`} />
-                  </div>
-                  <div className="friend-meta">
-                    <span className="friend-uname">{f.name || f.username}</span>
-                    <span className="friend-sub">@{f.username} · {f.online ? 'Online' : 'Offline'}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="friend-msg-icon-btn"
-                    title={`Message @${f.username}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openDmWithFriend(f);
-                    }}
-                  >
-                    <IcoMessage size={14} />
-                  </button>
-                </div>
-              ))}
-              {filteredFriends.length === 0 && (
-                <p className="sidebar-empty">No friends yet. Click &quot;+ Add&quot; to find users.</p>
-              )}
-            </div>
-          )}
-        </aside>
-
-        {activeChat.type === 'posts' ? (
-          <PostsPanel
-            token={token}
-            currentUser={currentUser}
-            onOpenProfile={openUserProfile}
-            showToast={showToast}
-          />
-        ) : (
-        <main ref={messagesScrollRef} className="chat-messages" onScroll={handleMessagesScroll}>
-          {isPrivateRoom && !activeRoomKey && (
-            <form className="private-room-lock-bar" onSubmit={unlockPrivateRoom}>
-              <span className="icon-chip"><IcoLock size={13} /> This room is End-to-End Encrypted. Enter passphrase to decrypt &amp; send:</span>
-              <input
-                type="password"
-                className="lock-pass-input"
-                placeholder="Room passphrase..."
-                value={roomPassInput}
-                onChange={(e) => setRoomPassInput(e.target.value)}
-              />
-              <button type="submit" className="btn-sm cyan">Unlock</button>
-            </form>
-          )}
-
-          {activeChat.type === 'dm' && (
-            <div className="e2ee-banner icon-chip">
-              <IcoLock size={13} />
-              <span>Messages, files &amp; voice notes with <strong>@{activeChat.peer}</strong> are End-to-End Encrypted and permanently saved. Call history stays separate in <strong>Calls</strong>.</span>
-            </div>
-          )}
-
-          {pinnedMsgs.length > 0 && (
-            <div
-              className="pinned-bar"
-              onClick={() => jumpToMessage(pinnedMsgs[0].id)}
-              title="Click to jump to pinned message"
-            >
-              <IcoPin size={13} />
-              <span className="pinned-bar-text">
-                <strong>@{pinnedMsgs[0].sender}:</strong>{' '}
-                {pinnedMsgs[0].text || pinnedMsgs[0].fileName || 'Pinned message'}
-                {pinnedMsgs.length > 1 ? ` (+${pinnedMsgs.length - 1} more)` : ''}
-              </span>
-              <button
-                className="pinned-bar-close"
-                title="Unpin"
-                onClick={(e) => { e.stopPropagation(); handleMessageAction('unpin', pinnedMsgs[0]); }}
-              >
-                <IcoX size={13} />
-              </button>
-            </div>
-          )}
-
-          <div className="messages-inner">
-            {activeChat.type === 'dm' && hasMoreDms[activeChat.peer] && (
-              <button className="load-older-btn icon-chip" onClick={() => loadOlderDms(activeChat.peer)}>
-                <IcoArrowUp size={12} /> Load older messages
-              </button>
-            )}
-            {visibleMessages.length === 0 && (
-              <div className="empty-state">
-                <div className="empty-icon">{activeChat.type === 'dm' ? <IcoLock size={28} /> : <IcoMessage size={28} />}</div>
-                <p>{msgSearch || msgTypeFilter !== 'all' ? 'No messages match your filter.' : 'No messages yet — say hello.'}</p>
-              </div>
-            )}
-            {visibleMessages.map((msg, i) => {
-              const isOwn = msg.sender === username;
-              const showAvatar = !isOwn && (i === 0 || visibleMessages[i - 1]?.sender !== msg.sender);
-              return (
-                <Message
-                  key={msg.id || i}
-                  msg={msg}
-                  isOwn={isOwn}
-                  showAvatar={showAvatar}
-                  myUsername={username}
-                  onPreviewImage={setPreviewImage}
-                  onOpenMenu={(m, x, y) => setCtxMenu({ msg: m, x, y })}
-                  onJumpToMsg={jumpToMessage}
-                  selectMode={selectMode}
-                  selected={selectedIds.includes(msg.id)}
-                  onToggleSelect={toggleSelectMsg}
-                  highlighted={flashMsgId === msg.id}
-                />
-              );
-            })}
-            {typingOthers.length > 0 && (
-              <div className="typing-indicator">
-                <div className="typing-dots"><span /><span /><span /></div>
-                <span className="typing-label">
-                  {typingOthers.length === 1 ? `${typingOthers[0]} is typing` : `${typingOthers.join(', ')} are typing`}…
-                </span>
-              </div>
-            )}
-            <div ref={bottomRef} />
-          </div>
-          {showScrollBottom && (
+          <div className="nav-rail-items">
             <button
               type="button"
-              className="scroll-bottom-btn"
-              title="Jump to latest message"
-              onClick={() => {
-                const el = messagesScrollRef.current;
-                if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-              }}
+              className={`rail-btn ${mainTab === 'home' ? 'active' : ''}`}
+              onClick={() => goToTab('home')}
+              title="Home Feed"
             >
-              <IcoArrowDown size={16} />
+              <IcoHome size={20} filled={mainTab === 'home'} />
+              <span>Home</span>
             </button>
+            <button
+              type="button"
+              className={`rail-btn ${mainTab === 'messages' ? 'active' : ''}`}
+              onClick={() => goToTab('messages')}
+              title="Messages & Calls"
+            >
+              <IcoMessage size={20} />
+              {totalUnreadDms > 0 && <span className="nav-badge">{totalUnreadDms > 9 ? '9+' : totalUnreadDms}</span>}
+              <span>Msgs</span>
+            </button>
+            <button
+              type="button"
+              className={`rail-btn ${mainTab === 'rooms' ? 'active' : ''}`}
+              onClick={() => goToTab('rooms')}
+              title="Chatrooms"
+            >
+              <IcoHash size={20} />
+              <span>Rooms</span>
+            </button>
+            <button
+              type="button"
+              className={`rail-btn ${mainTab === 'search' ? 'active' : ''}`}
+              onClick={() => goToTab('search')}
+              title="Search Users"
+            >
+              <IcoSearch size={20} />
+              <span>Search</span>
+            </button>
+            <button
+              type="button"
+              className={`rail-btn ${mainTab === 'profile' ? 'active' : ''}`}
+              onClick={() => goToTab('profile')}
+              title="Profile & Settings"
+            >
+              {profileAvatar ? (
+                <img src={profileAvatar} alt={username} className={`rail-avatar ${mainTab === 'profile' ? 'active' : ''}`} />
+              ) : (
+                <IcoUser size={20} />
+              )}
+              <span>Profile</span>
+            </button>
+          </div>
+
+          <div className="nav-rail-bottom">
+            <button
+              type="button"
+              className={`rail-btn ${showNotifications ? 'active' : ''}`}
+              onClick={() => { setShowNotifications(true); fetchNotifications(); }}
+              title="Notifications"
+            >
+              <IcoBell size={19} />
+              {totalNotifBadge > 0 && <span className="nav-badge">{totalNotifBadge > 9 ? '9+' : totalNotifBadge}</span>}
+            </button>
+            {currentUser.role === 'admin' && (
+              <button type="button" className="rail-btn admin" onClick={onOpenAdmin} title="Admin Panel">
+                <IcoShield size={19} />
+              </button>
+            )}
+            <button type="button" className="rail-btn danger" onClick={onLogout} title="Logout">
+              <IcoLogOut size={18} />
+            </button>
+          </div>
+        </nav>
+
+        {/* Right Content Column */}
+        <div
+          className={`app-main-col ${inConversation ? 'in-conv' : ''}`}
+          onTouchStart={handleSwipeStart}
+          onTouchEnd={handleSwipeEnd}
+        >
+          {/* Contextual Top Header */}
+          <header className="chat-header">
+            <div className="chat-header-left">
+              {inConversation ? (
+                <>
+                  <button
+                    type="button"
+                    className="icon-btn mobile-back-btn"
+                    onClick={() => { setInConversation(false); setShowFilterBar(false); }}
+                    title="Back"
+                  >
+                    <IcoArrowLeft size={18} />
+                  </button>
+                  <div className="room-info">
+                    {activeChat.type === 'dm' ? (
+                      <>
+                        <span className="e2ee-pill icon-chip"><IcoLock size={11} /><span className="e2ee-pill-text">E2EE</span></span>
+                        <span className="room-name" style={{ cursor: 'pointer' }} onClick={() => openUserProfile(activeChat.peer)}>
+                          @{activeChat.peer}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="room-hash"><IcoHash size={14} /></span>
+                        <span className="room-name">{room}</span>
+                        {isPrivateRoom && <span className="e2ee-pill icon-chip"><IcoLock size={11} /><span className="e2ee-pill-text">Encrypted</span></span>}
+                      </>
+                    )}
+                  </div>
+                </>
+              ) : mainTab === 'home' ? (
+                <div className="room-info">
+                  <span className="ig-wordmark">KRCC</span>
+                  <span className="ig-wordmark-sub">Feed</span>
+                </div>
+              ) : mainTab === 'messages' ? (
+                <div className="room-info">
+                  <span className="room-name">Messages</span>
+                </div>
+              ) : mainTab === 'rooms' ? (
+                <div className="room-info">
+                  <span className="room-name">Chatrooms</span>
+                </div>
+              ) : mainTab === 'search' ? (
+                <div className="room-info">
+                  <span className="room-name">Search</span>
+                </div>
+              ) : (
+                <div className="room-info">
+                  <span className="room-name">@{username}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="chat-header-right">
+              {inConversation ? (
+                <>
+                  <button
+                    className={`hdr-filter-btn hdr-desktop-only icon-chip ${showFilterBar ? 'active' : ''}`}
+                    onClick={() => setShowFilterBar((v) => !v)}
+                    title="Search & Filter Messages"
+                  >
+                    <IcoSearch size={13} /> Filter
+                  </button>
+                  {activeChat.type === 'room' && (
+                    <span className="online-badge hdr-desktop-only"><span className="online-dot" />{roomUsers.length}</span>
+                  )}
+                  <button
+                    className="hdr-call-btn voice"
+                    onClick={handleVoiceCall}
+                    title="Friends-only Voice call"
+                  >
+                    <IcoPhone size={15} />
+                  </button>
+                  <button
+                    className="hdr-call-btn video"
+                    onClick={handleVideoCall}
+                    title="Friends-only Video call"
+                  >
+                    <IcoVideo size={15} />
+                  </button>
+                  <div className="hdr-mobile-more-wrap" ref={moreMenuRef}>
+                    <button
+                      className="icon-btn"
+                      onClick={() => setShowMoreMenu((v) => !v)}
+                      title="More options"
+                    >
+                      <IcoMoreVertical size={18} />
+                    </button>
+                    {showMoreMenu && (
+                      <div className="hdr-more-menu">
+                        {activeChat.type === 'dm' && (
+                          <button
+                            className="hdr-more-item icon-chip"
+                            onClick={() => { setShowMoreMenu(false); openUserProfile(activeChat.peer); }}
+                          >
+                            <IcoUser size={14} /> View Profile
+                          </button>
+                        )}
+                        <button
+                          className={`hdr-more-item icon-chip ${showFilterBar ? 'active' : ''}`}
+                          onClick={() => { setShowMoreMenu(false); setShowFilterBar((v) => !v); }}
+                        >
+                          <IcoSearch size={14} /> Search &amp; Filter
+                        </button>
+                        <button
+                          className="hdr-more-item icon-chip"
+                          onClick={() => { setShowMoreMenu(false); setInConversation(false); setMainTab('messages'); setMsgFolder('calls'); fetchCallLogs(); }}
+                        >
+                          <IcoPhone size={14} /> Call History
+                        </button>
+                        {currentUser.role === 'admin' && (
+                          <button
+                            className="hdr-more-item admin icon-chip"
+                            onClick={() => { setShowMoreMenu(false); onOpenAdmin(); }}
+                          >
+                            <IcoShield size={14} /> Admin Panel
+                          </button>
+                        )}
+                        <div className="hdr-more-sep" />
+                        <button
+                          className="hdr-more-item danger icon-chip"
+                          onClick={() => { setShowMoreMenu(false); onLogout(); }}
+                        >
+                          <IcoLogOut size={14} /> Logout
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  {mainTab === 'rooms' && (
+                    <button
+                      type="button"
+                      className="hdr-filter-btn icon-chip"
+                      onClick={() => setShowNewRoom(true)}
+                      title="Create new room"
+                    >
+                      <IcoHash size={13} /> + New
+                    </button>
+                  )}
+                  {mainTab === 'messages' && (
+                    <button
+                      type="button"
+                      className="hdr-icon-action"
+                      onClick={() => goToTab('search')}
+                      title="Find friends"
+                    >
+                      <IcoUserPlus size={18} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="hdr-icon-action ntf-bell-btn"
+                    onClick={() => { setShowNotifications(true); fetchNotifications(); }}
+                    title="Notifications"
+                  >
+                    <IcoBell size={19} />
+                    {totalNotifBadge > 0 && (
+                      <span className="ntf-bell-dot">{totalNotifBadge > 9 ? '9+' : totalNotifBadge}</span>
+                    )}
+                  </button>
+                  {currentUser.role === 'admin' && (
+                    <button
+                      type="button"
+                      className="hdr-admin-btn hdr-desktop-only icon-chip"
+                      onClick={onOpenAdmin}
+                      title="Admin Panel"
+                    >
+                      <IcoShield size={13} /> Admin
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </header>
+
+          {/* Message Filter Bar (only inside conversation) */}
+          {showActiveConversation && showFilterBar && (
+            <div className="filter-bar">
+              <input
+                className="filter-search-input"
+                placeholder="Search messages, senders, filenames..."
+                value={msgSearch}
+                onChange={(e) => setMsgSearch(e.target.value)}
+              />
+              <div className="filter-chip-row">
+                {[
+                  ['all', 'All'],
+                  ['text', 'Text'],
+                  ['image', 'Images'],
+                  ['file', 'Files'],
+                  ['voice', 'Voice'],
+                  ['encrypted', 'Encrypted'],
+                  ['starred', 'Starred'],
+                ].map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    className={`f-chip icon-chip ${msgTypeFilter === k ? 'active' : ''}`}
+                    onClick={() => setMsgTypeFilter(k)}
+                  >
+                    {k === 'encrypted' && <IcoLock size={11} />}
+                    {k === 'starred' && <IcoStar size={11} />}
+                    {lbl}
+                  </button>
+                ))}
+                <button
+                  className={`f-chip icon-chip ${safeFilterOn ? 'active-green' : ''}`}
+                  onClick={() => setSafeFilterOn((v) => !v)}
+                  title="Toggle profanity/blocked-word masking"
+                >
+                  <IcoShield size={11} /> Safe Filter: {safeFilterOn ? 'ON' : 'OFF'}
+                </button>
+                {(msgSearch || msgTypeFilter !== 'all') && (
+                  <button className="f-chip" onClick={() => { setMsgSearch(''); setMsgTypeFilter('all'); }}>
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
           )}
-        </main>
-        )}
+
+          {/* Body: Active Slide OR Split Sidebar+Conversation */}
+          <div className="chat-body">
+            {/* SLIDE 1: HOME (Posts & Highlights Feed) */}
+            {mainTab === 'home' && !inConversation && (
+              <PostsPanel
+                token={token}
+                currentUser={currentUser}
+                onOpenProfile={openUserProfile}
+                showToast={showToast}
+              />
+            )}
+
+            {/* SLIDE 4: SEARCH (with Persistent Search History) */}
+            {mainTab === 'search' && !inConversation && (
+              <SearchPage
+                token={token}
+                onOpenProfile={openUserProfile}
+                onSendRequest={(target) => {
+                  socket.send({ type: 'FRIEND_REQUEST', target });
+                  showToast(`Friend request sent to @${target}`);
+                }}
+                onAcceptRequest={(target) => {
+                  socket.send({ type: 'FRIEND_ACCEPT', target });
+                  showToast(`You are now friends with @${target}`);
+                }}
+                showToast={showToast}
+              />
+            )}
+
+            {/* SLIDE 5: PROFILE (Posts + Account Settings) */}
+            {mainTab === 'profile' && !inConversation && (
+              <ProfilePage
+                token={token}
+                currentUser={currentUser}
+                friends={friends}
+                profileName={profileName}
+                setProfileName={setProfileName}
+                profileBio={profileBio}
+                setProfileBio={setProfileBio}
+                profileStatus={profileStatus}
+                setProfileStatus={setProfileStatus}
+                profileGender={profileGender}
+                setProfileGender={setProfileGender}
+                profileDob={profileDob}
+                setProfileDob={setProfileDob}
+                profileAvatar={profileAvatar}
+                handleAvatarChange={handleAvatarChange}
+                keyBundle={keyBundle}
+                myPosts={myPosts}
+                setMyPosts={setMyPosts}
+                loadingMyPosts={loadingMyPosts}
+                curPass={curPass}
+                setCurPass={setCurPass}
+                newPass={newPass}
+                setNewPass={setNewPass}
+                confirmNewPass={confirmNewPass}
+                setConfirmNewPass={setConfirmNewPass}
+                passErr={passErr}
+                setPassErr={setPassErr}
+                passMsg={passMsg}
+                setPassMsg={setPassMsg}
+                savingPass={savingPass}
+                handleChangePassword={handleChangePassword}
+                sessions={sessions}
+                loadingSessions={loadingSessions}
+                loadSessions={loadSessions}
+                handleRevokeSession={handleRevokeSession}
+                handleRevokeOtherSessions={handleRevokeOtherSessions}
+                emailPrefs={emailPrefs}
+                savingPrefs={savingPrefs}
+                handleSaveEmailPrefs={handleSaveEmailPrefs}
+                onOpenProfile={openUserProfile}
+                onOpenAdmin={onOpenAdmin}
+                onLogout={onLogout}
+                showToast={showToast}
+              />
+            )}
+
+            {/* SLIDE 2: MESSAGES (Chats + Calls folders) */}
+            {mainTab === 'messages' && (
+              <aside className={`list-pane ${inConversation ? 'hide-on-mobile' : ''}`}>
+                <div className="folder-tabs">
+                  <button
+                    type="button"
+                    className={`folder-tab icon-chip ${msgFolder === 'chats' ? 'active' : ''}`}
+                    onClick={() => { setMsgFolder('chats'); fetchDmThreads(); }}
+                  >
+                    <IcoMessage size={14} />
+                    <span>Chats</span>
+                    {totalUnreadDms > 0 && <span className="s-badge">{totalUnreadDms}</span>}
+                  </button>
+                  <button
+                    type="button"
+                    className={`folder-tab icon-chip ${msgFolder === 'calls' ? 'active' : ''}`}
+                    onClick={() => { setMsgFolder('calls'); fetchCallLogs(); }}
+                  >
+                    <IcoPhone size={14} />
+                    <span>Calls</span>
+                  </button>
+                </div>
+
+                {msgFolder === 'calls' ? (
+                  <CallsHistoryTab
+                    calls={callLogs}
+                    myUsername={username}
+                    friends={friends}
+                    onCallBack={(target, type) => startCall(target, type)}
+                    onDeleteOne={deleteOneCallLog}
+                    onClearAll={clearCallHistory}
+                    onOpenProfile={openUserProfile}
+                    onOpenAddFriend={() => goToTab('search')}
+                  />
+                ) : (
+                  <div className="sidebar-scroll">
+                    <div className="friend-filter-box">
+                      <input
+                        className="friend-search-inp"
+                        placeholder="Search chats..."
+                        value={chatSearch}
+                        onChange={(e) => setChatSearch(e.target.value)}
+                      />
+                    </div>
+                    {sortedChatThreads.map((t) => {
+                      const isMine = t.lastSender === username;
+                      let preview = 'Encrypted message';
+                      if (t.lastDeletedForAll) preview = 'Message deleted';
+                      else if (t.lastIsVoice) preview = 'Voice note';
+                      else if (t.lastFileType && t.lastFileType.startsWith('image/')) preview = 'Photo';
+                      else if (t.lastFileName) preview = t.lastFileName;
+                      const previewText = t.lastDeletedForAll ? preview : `${isMine ? 'You: ' : ''}${preview}`;
+                      return (
+                        <div
+                          key={t.peer}
+                          className={`chat-thread-row ${activeChat.type === 'dm' && activeChat.peer === t.peer ? 'active' : ''}`}
+                          onClick={() => openDmWithFriend({ username: t.peer, publicKey: t.publicKey })}
+                        >
+                          <div className="chat-thread-av">
+                            <Avatar name={t.peer} size={40} src={t.avatarUrl} />
+                            <span className={`chat-thread-dot ${t.online ? 'on' : ''}`} />
+                          </div>
+                          <div className="chat-thread-meta">
+                            <div className="chat-thread-top">
+                              <span className="chat-thread-name">{t.name || t.peer}</span>
+                              <span className="chat-thread-time">{fmtThreadTime(t.lastTimestamp)}</span>
+                            </div>
+                            <div className="chat-thread-bottom">
+                              <span className="chat-thread-preview icon-chip">
+                                {!t.lastDeletedForAll && t.lastIsVoice && <IcoMic size={11} />}
+                                {!t.lastDeletedForAll && t.lastFileType && t.lastFileType.startsWith('image/') && <IcoImage size={11} />}
+                                {!t.lastDeletedForAll && t.lastFileName && !(t.lastFileType && t.lastFileType.startsWith('image/')) && !t.lastIsVoice && <IcoFile size={11} />}
+                                {!t.lastDeletedForAll && !t.lastIsVoice && !t.lastFileName && <IcoLock size={10} />}
+                                <span>{previewText}</span>
+                              </span>
+                              {t.unreadCount > 0 && <span className="unread-pill">{t.unreadCount}</span>}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {friends.length > 0 && (
+                      <div className="friends-mini-strip">
+                        <div className="sidebar-title" style={{ margin: '10px 4px 6px' }}>Friends ({friends.length})</div>
+                        {friends.map((f) => (
+                          <div
+                            key={`fm-${f.username}`}
+                            className="friend-nav-item"
+                            onClick={() => openUserProfile(f.username)}
+                            title={`View @${f.username}'s profile`}
+                          >
+                            <div className="chat-thread-av">
+                              <Avatar name={f.username} size={32} src={f.avatarUrl} />
+                              <span className={`chat-thread-dot ${f.online ? 'on' : ''}`} />
+                            </div>
+                            <div className="friend-meta">
+                              <span className="friend-uname">{f.name || f.username}</span>
+                              <span className="friend-sub">@{f.username} · {f.online ? 'Online' : 'Offline'}</span>
+                            </div>
+                            <button
+                              type="button"
+                              className="friend-msg-icon-btn"
+                              title={`Message @${f.username}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openDmWithFriend(f);
+                              }}
+                            >
+                              <IcoMessage size={14} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {sortedChatThreads.length === 0 && friends.length === 0 && (
+                      <div className="sidebar-empty-box">
+                        <p className="sidebar-empty">No conversations yet.</p>
+                        <button className="btn-sm cyan icon-chip" onClick={() => goToTab('search')}>
+                          <IcoSearch size={12} /> Find Friends
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </aside>
+            )}
+
+            {/* SLIDE 3: CHATROOMS */}
+            {mainTab === 'rooms' && (
+              <aside className={`list-pane ${inConversation ? 'hide-on-mobile' : ''}`}>
+                <div className="sidebar-scroll">
+                  <div className="sidebar-title-row">
+                    <span className="sidebar-title">All Rooms ({roomsList.length})</span>
+                    <button className="mini-add-btn" onClick={() => setShowNewRoom(true)} title="New Room">+ New</button>
+                  </div>
+                  {roomsList.map((r) => (
+                    <button
+                      key={r.name}
+                      className={`room-nav-item room-card-item ${activeChat.type === 'room' && room === r.name ? 'active' : ''}`}
+                      onClick={() => openRoomChat(r.name)}
+                    >
+                      <span className="room-card-ico">
+                        {r.isPrivate ? <IcoLock size={15} /> : <IcoHash size={15} />}
+                      </span>
+                      <div className="room-card-meta">
+                        <span className="room-card-name">{r.name}</span>
+                        <span className="room-card-sub">{r.isPrivate ? 'Private E2EE room' : 'Public chatroom'}</span>
+                      </div>
+                    </button>
+                  ))}
+
+                  <div className="sidebar-title" style={{ marginTop: 14 }}>Online in #{room} · {roomUsers.length}</div>
+                  <div className="user-list">
+                    {roomUsers.map((u) => {
+                      const isFriend = friends.some((f) => f.username === u);
+                      const isPending = outgoingReqs.includes(u);
+                      return (
+                        <div key={u} className="user-item">
+                          <Avatar name={u} size={28} />
+                          <span
+                            className="user-name"
+                            style={{ color: getColor(u), cursor: 'pointer' }}
+                            onClick={() => openUserProfile(u)}
+                            title="View profile"
+                          >
+                            {u}{u === username && <span className="you-badge"> you</span>}
+                          </span>
+                          {u !== username && !isFriend && !isPending && (
+                            <button
+                              className="quick-add-btn"
+                              onClick={() => socket.send({ type: 'FRIEND_REQUEST', target: u })}
+                              title={`Add ${u} as friend`}
+                            >
+                              +
+                            </button>
+                          )}
+                          <span className="user-sdot" />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </aside>
+            )}
+
+            {/* ACTIVE CONVERSATION PANE (Full-screen on mobile when inConversation; split view on desktop) */}
+            {showActiveConversation && (
+              <main
+                ref={messagesScrollRef}
+                className={`chat-messages ${!inConversation ? 'hide-on-mobile' : ''}`}
+                onScroll={handleMessagesScroll}
+              >
+                {isPrivateRoom && !activeRoomKey && activeChat.type === 'room' && (
+                  <form className="private-room-lock-bar" onSubmit={unlockPrivateRoom}>
+                    <span className="icon-chip"><IcoLock size={13} /> This room is End-to-End Encrypted. Enter passphrase to decrypt &amp; send:</span>
+                    <input
+                      type="password"
+                      className="lock-pass-input"
+                      placeholder="Room passphrase..."
+                      value={roomPassInput}
+                      onChange={(e) => setRoomPassInput(e.target.value)}
+                    />
+                    <button type="submit" className="btn-sm cyan">Unlock</button>
+                  </form>
+                )}
+
+                {activeChat.type === 'dm' && (
+                  <div className="e2ee-banner icon-chip">
+                    <IcoLock size={13} />
+                    <span>Messages, files &amp; voice notes with <strong>@{activeChat.peer}</strong> are End-to-End Encrypted and permanently saved. Call history stays in the <strong>Calls</strong> folder.</span>
+                  </div>
+                )}
+
+                {pinnedMsgs.length > 0 && (
+                  <div
+                    className="pinned-bar"
+                    onClick={() => jumpToMessage(pinnedMsgs[0].id)}
+                    title="Click to jump to pinned message"
+                  >
+                    <IcoPin size={13} />
+                    <span className="pinned-bar-text">
+                      <strong>@{pinnedMsgs[0].sender}:</strong>{' '}
+                      {pinnedMsgs[0].text || pinnedMsgs[0].fileName || 'Pinned message'}
+                      {pinnedMsgs.length > 1 ? ` (+${pinnedMsgs.length - 1} more)` : ''}
+                    </span>
+                    <button
+                      className="pinned-bar-close"
+                      title="Unpin"
+                      onClick={(e) => { e.stopPropagation(); handleMessageAction('unpin', pinnedMsgs[0]); }}
+                    >
+                      <IcoX size={13} />
+                    </button>
+                  </div>
+                )}
+
+                <div className="messages-inner">
+                  {activeChat.type === 'dm' && hasMoreDms[activeChat.peer] && (
+                    <button className="load-older-btn icon-chip" onClick={() => loadOlderDms(activeChat.peer)}>
+                      <IcoArrowUp size={12} /> Load older messages
+                    </button>
+                  )}
+                  {visibleMessages.length === 0 && (
+                    <div className="empty-state">
+                      <div className="empty-icon">{activeChat.type === 'dm' ? <IcoLock size={28} /> : <IcoMessage size={28} />}</div>
+                      <p>{msgSearch || msgTypeFilter !== 'all' ? 'No messages match your filter.' : 'No messages yet — say hello.'}</p>
+                    </div>
+                  )}
+                  {visibleMessages.map((msg, i) => {
+                    const isOwn = msg.sender === username;
+                    const showAvatar = !isOwn && (i === 0 || visibleMessages[i - 1]?.sender !== msg.sender);
+                    return (
+                      <Message
+                        key={msg.id || i}
+                        msg={msg}
+                        isOwn={isOwn}
+                        showAvatar={showAvatar}
+                        myUsername={username}
+                        onPreviewImage={setPreviewImage}
+                        onOpenMenu={(m, x, y) => setCtxMenu({ msg: m, x, y })}
+                        onJumpToMsg={jumpToMessage}
+                        selectMode={selectMode}
+                        selected={selectedIds.includes(msg.id)}
+                        onToggleSelect={toggleSelectMsg}
+                        highlighted={flashMsgId === msg.id}
+                      />
+                    );
+                  })}
+                  {typingOthers.length > 0 && (
+                    <div className="typing-indicator">
+                      <div className="typing-dots"><span /><span /><span /></div>
+                      <span className="typing-label">
+                        {typingOthers.length === 1 ? `${typingOthers[0]} is typing` : `${typingOthers.join(', ')} are typing`}…
+                      </span>
+                    </div>
+                  )}
+                  <div ref={bottomRef} />
+                </div>
+                {showScrollBottom && (
+                  <button
+                    type="button"
+                    className="scroll-bottom-btn"
+                    title="Jump to latest message"
+                    onClick={() => {
+                      const el = messagesScrollRef.current;
+                      if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+                    }}
+                  >
+                    <IcoArrowDown size={16} />
+                  </button>
+                )}
+              </main>
+            )}
+          </div>
+
+          {/* Multi-select Action Bar */}
+          {showActiveConversation && selectMode && (
+            <div className={`select-bar ${!inConversation ? 'hide-on-mobile' : ''}`}>
+              <span className="select-bar-count">{selectedIds.length} selected</span>
+              <div className="select-bar-actions">
+                <button
+                  className="select-bar-btn"
+                  disabled={!selectedMsgObjs.length}
+                  onClick={async () => {
+                    const txt = selectedMsgObjs.filter((m) => m.text).map((m) => `${m.sender}: ${m.text}`).join('\n');
+                    if (!txt) return showToast('No text to copy.');
+                    try { await navigator.clipboard.writeText(txt); showToast('Copied selected messages'); } catch {}
+                  }}
+                >
+                  Copy
+                </button>
+                <button
+                  className="select-bar-btn"
+                  disabled={!selectedMsgObjs.length}
+                  onClick={() => setForwardMsgs(selectedMsgObjs)}
+                >
+                  Forward
+                </button>
+                <button
+                  className="select-bar-btn icon-chip"
+                  disabled={!selectedMsgObjs.length}
+                  onClick={() => {
+                    selectedMsgObjs.forEach((m) => handleMessageAction('star', m));
+                    setSelectMode(false);
+                    setSelectedIds([]);
+                  }}
+                >
+                  <IcoStar size={12} /> Star
+                </button>
+                <button
+                  className="select-bar-btn danger"
+                  disabled={!selectedMsgObjs.length}
+                  onClick={() => setDeleteMsgs(selectedMsgObjs)}
+                >
+                  Delete
+                </button>
+                <button
+                  className="select-bar-btn"
+                  onClick={() => { setSelectMode(false); setSelectedIds([]); }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Composer Footer (shown only inside an active chat) */}
+          {showActiveConversation && !selectMode && (
+            <footer className={`chat-footer ${!inConversation ? 'hide-on-mobile' : ''}`}>
+              {editingMsg && (
+                <div className="compose-context-bar edit">
+                  <div className="compose-context-meta">
+                    <div className="compose-context-title icon-chip"><IcoEdit size={12} /> Editing message</div>
+                    <div className="compose-context-text">{editingMsg.text}</div>
+                  </div>
+                  <button className="pinned-bar-close" onClick={() => { setEditingMsg(null); setInput(''); }}><IcoX size={13} /></button>
+                </div>
+              )}
+              {!editingMsg && replyTo && (
+                <div className="compose-context-bar">
+                  <div className="compose-context-meta">
+                    <div className="compose-context-title icon-chip"><IcoReply size={12} /> Replying to @{replyTo.sender}</div>
+                    <div className="compose-context-text">{replyTo.snippet || (replyTo.fileName ? `Attachment: ${replyTo.fileName}` : 'Message')}</div>
+                  </div>
+                  <button className="pinned-bar-close" onClick={() => setReplyTo(null)}><IcoX size={13} /></button>
+                </div>
+              )}
+              {showEmoji && (
+                <div ref={emojiRef} className="emoji-picker-wrap">
+                  <EmojiPicker onPick={(e) => { setInput((p) => p + e); inputRef.current?.focus(); }} />
+                </div>
+              )}
+              {isRecording && (
+                <div className="recording-bar">
+                  <span className="rec-dot" /><span>Recording…</span>
+                  <button className="rec-send icon-chip" onClick={stopRecording}><IcoCheck size={12} /> Send</button>
+                </div>
+              )}
+              <div className="input-row">
+                <div className="input-tools-left">
+                  <button className={`tool-btn ${showEmoji ? 'active' : ''}`} onClick={() => setShowEmoji((v) => !v)} title="Emoji">
+                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
+                  </button>
+                  <button className="tool-btn" onClick={() => fileInputRef.current?.click()} title="Attach file">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    <input ref={fileInputRef} type="file" accept="*/*" style={{ display: 'none' }} onChange={handleFileChange} />
+                  </button>
+                  <button
+                    className={`tool-btn mic-btn ${isRecording ? 'recording' : ''}`}
+                    onMouseDown={startRecording} onMouseUp={stopRecording}
+                    onTouchStart={startRecording} onTouchEnd={stopRecording}
+                    title="Hold to record voice message"
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                  </button>
+                </div>
+                <div className="input-wrap">
+                  <textarea
+                    ref={inputRef}
+                    className="chat-input"
+                    placeholder={
+                      activeChat.type === 'dm'
+                        ? `Message @${activeChat.peer}`
+                        : isPrivateRoom
+                          ? `Encrypted message #${room}`
+                          : `Message #${room}`
+                    }
+                    value={input}
+                    onChange={handleInputChange}
+                    onKeyDown={handleKeyDown}
+                    rows={1}
+                  />
+                </div>
+                <button className={`send-btn ${input.trim() ? 'active' : ''}`} onClick={() => sendMessage()} disabled={!input.trim()}>
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                </button>
+              </div>
+            </footer>
+          )}
+
+          {/* Instagram-style Mobile Bottom Navigation Bar (hidden while typing inside an active chat) */}
+          {!inConversation && (
+            <nav className="bottom-nav" aria-label="Bottom navigation">
+              <button
+                type="button"
+                className={`bnav-btn ${mainTab === 'home' ? 'active' : ''}`}
+                onClick={() => goToTab('home')}
+                aria-label="Home"
+              >
+                <IcoHome size={22} filled={mainTab === 'home'} />
+              </button>
+              <button
+                type="button"
+                className={`bnav-btn ${mainTab === 'messages' ? 'active' : ''}`}
+                onClick={() => goToTab('messages')}
+                aria-label="Messages"
+              >
+                <span className="bnav-ico-wrap">
+                  <IcoMessage size={22} />
+                  {totalUnreadDms > 0 && <span className="bnav-badge">{totalUnreadDms > 9 ? '9+' : totalUnreadDms}</span>}
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`bnav-btn ${mainTab === 'rooms' ? 'active' : ''}`}
+                onClick={() => goToTab('rooms')}
+                aria-label="Chatrooms"
+              >
+                <IcoHash size={22} />
+              </button>
+              <button
+                type="button"
+                className={`bnav-btn ${mainTab === 'search' ? 'active' : ''}`}
+                onClick={() => goToTab('search')}
+                aria-label="Search"
+              >
+                <IcoSearch size={22} />
+              </button>
+              <button
+                type="button"
+                className={`bnav-btn ${mainTab === 'profile' ? 'active' : ''}`}
+                onClick={() => goToTab('profile')}
+                aria-label="Profile"
+              >
+                <span className="bnav-ico-wrap">
+                  {profileAvatar ? (
+                    <img src={profileAvatar} alt={username} className={`bnav-avatar ${mainTab === 'profile' ? 'active' : ''}`} />
+                  ) : (
+                    <IcoUser size={22} />
+                  )}
+                  {totalNotifBadge > 0 && <span className="bnav-dot" />}
+                </span>
+              </button>
+            </nav>
+          )}
+        </div>
       </div>
-
-      {/* Multi-select Action Bar */}
-      {activeChat.type !== 'posts' && selectMode && (
-        <div className="select-bar">
-          <span className="select-bar-count">{selectedIds.length} selected</span>
-          <div className="select-bar-actions">
-            <button
-              className="select-bar-btn"
-              disabled={!selectedMsgObjs.length}
-              onClick={async () => {
-                const txt = selectedMsgObjs.filter((m) => m.text).map((m) => `${m.sender}: ${m.text}`).join('\n');
-                if (!txt) return showToast('No text to copy.');
-                try { await navigator.clipboard.writeText(txt); showToast('Copied selected messages'); } catch {}
-              }}
-            >
-              Copy
-            </button>
-            <button
-              className="select-bar-btn"
-              disabled={!selectedMsgObjs.length}
-              onClick={() => setForwardMsgs(selectedMsgObjs)}
-            >
-              Forward
-            </button>
-            <button
-              className="select-bar-btn icon-chip"
-              disabled={!selectedMsgObjs.length}
-              onClick={() => {
-                selectedMsgObjs.forEach((m) => handleMessageAction('star', m));
-                setSelectMode(false);
-                setSelectedIds([]);
-              }}
-            >
-              <IcoStar size={12} /> Star
-            </button>
-            <button
-              className="select-bar-btn danger"
-              disabled={!selectedMsgObjs.length}
-              onClick={() => setDeleteMsgs(selectedMsgObjs)}
-            >
-              Delete
-            </button>
-            <button
-              className="select-bar-btn"
-              onClick={() => { setSelectMode(false); setSelectedIds([]); }}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Footer (hidden on Posts feed & during multi-select) */}
-      {activeChat.type !== 'posts' && !selectMode && (
-      <footer className="chat-footer">
-        {editingMsg && (
-          <div className="compose-context-bar edit">
-            <div className="compose-context-meta">
-              <div className="compose-context-title icon-chip"><IcoEdit size={12} /> Editing message</div>
-              <div className="compose-context-text">{editingMsg.text}</div>
-            </div>
-            <button className="pinned-bar-close" onClick={() => { setEditingMsg(null); setInput(''); }}><IcoX size={13} /></button>
-          </div>
-        )}
-        {!editingMsg && replyTo && (
-          <div className="compose-context-bar">
-            <div className="compose-context-meta">
-              <div className="compose-context-title icon-chip"><IcoReply size={12} /> Replying to @{replyTo.sender}</div>
-              <div className="compose-context-text">{replyTo.snippet || (replyTo.fileName ? `Attachment: ${replyTo.fileName}` : 'Message')}</div>
-            </div>
-            <button className="pinned-bar-close" onClick={() => setReplyTo(null)}><IcoX size={13} /></button>
-          </div>
-        )}
-        {showEmoji && (
-          <div ref={emojiRef} className="emoji-picker-wrap">
-            <EmojiPicker onPick={(e) => { setInput((p) => p + e); inputRef.current?.focus(); }} />
-          </div>
-        )}
-        {isRecording && (
-          <div className="recording-bar">
-            <span className="rec-dot" /><span>Recording…</span>
-            <button className="rec-send icon-chip" onClick={stopRecording}><IcoCheck size={12} /> Send</button>
-          </div>
-        )}
-        <div className="input-row">
-          <div className="input-tools-left">
-            <button className={`tool-btn ${showEmoji ? 'active' : ''}`} onClick={() => setShowEmoji((v) => !v)} title="Emoji">
-              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
-            </button>
-            <button className="tool-btn" onClick={() => fileInputRef.current?.click()} title="Attach file">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-              <input ref={fileInputRef} type="file" accept="*/*" style={{ display: 'none' }} onChange={handleFileChange} />
-            </button>
-            <button
-              className={`tool-btn mic-btn ${isRecording ? 'recording' : ''}`}
-              onMouseDown={startRecording} onMouseUp={stopRecording}
-              onTouchStart={startRecording} onTouchEnd={stopRecording}
-              title="Hold to record voice message"
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
-            </button>
-          </div>
-          <div className="input-wrap">
-            <textarea
-              ref={inputRef}
-              className="chat-input"
-              placeholder={
-                activeChat.type === 'dm'
-                  ? `Message @${activeChat.peer}`
-                  : isPrivateRoom
-                    ? `Encrypted message #${room}`
-                    : `Message #${room}`
-              }
-              value={input}
-              onChange={handleInputChange}
-              onKeyDown={handleKeyDown}
-              rows={1}
-            />
-          </div>
-          <button className={`send-btn ${input.trim() ? 'active' : ''}`} onClick={() => sendMessage()} disabled={!input.trim()}>
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-          </button>
-        </div>
-      </footer>
-      )}
     </div>
   );
 }

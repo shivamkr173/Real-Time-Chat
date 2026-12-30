@@ -374,3 +374,24 @@ export const IcoSliders = (p) => (
     <line x1="17" y1="16" x2="23" y2="16" />
   </Svg>
 );
+
+export const IcoHome = ({ filled = false, ...p }) => (
+  <Svg {...p} fill={filled ? 'currentColor' : 'none'}>
+    <path d="M3 9.5L12 3l9 6.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1V9.5z" />
+  </Svg>
+);
+
+export const IcoArrowLeft = (p) => (
+  <Svg {...p}>
+    <line x1="19" y1="12" x2="5" y2="12" />
+    <polyline points="12 19 5 12 12 5" />
+  </Svg>
+);
+
+export const IcoClock = (p) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="10" />
+    <polyline points="12 6 12 12 16 14" />
+  </Svg>
+);
+

@@ -293,6 +293,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
   const mutedRef = useRef(false);
   const camOffRef = useRef(false);
   const facingModeRef = useRef('user');
+  const switchingCamRef = useRef(false);
   const screenStreamRef = useRef(null);
   const screenSharingRef = useRef(false);
   const cameraTrackBackupRef = useRef(null);
@@ -882,42 +883,136 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     sendMediaState(mutedRef.current, nextCamOff);
   }, [sendMediaState]);
 
-  // Switch between front and rear cameras on mobile without dropping the call
+  // Switch between front and rear cameras safely on Android/Samsung/iOS without stalling
   const switchCamera = useCallback(async () => {
     if (!localStreamRef.current || callTypeRef.current !== 'video') return;
-    const nextFacing = facingModeRef.current === 'user' ? 'environment' : 'user';
-    try {
-      const newStream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { exact: nextFacing },
-          width: { ideal: 480, max: 640 },
-          height: { ideal: 640, max: 640 },
-          frameRate: { ideal: 20, max: 24 },
-        },
-        audio: false,
-      });
-      const newTrack = newStream.getVideoTracks()[0];
-      if (!newTrack) return;
+    if (screenSharingRef.current) {
+      notify('Pehle screen share band karo, phir camera switch karo.');
+      return;
+    }
+    if (switchingCamRef.current) return;
+    switchingCamRef.current = true;
+
+    const prevFacing = facingModeRef.current;
+    const nextFacing = prevFacing === 'user' ? 'environment' : 'user';
+    const prevTrack = localStreamRef.current.getVideoTracks()[0] || null;
+    const prevDeviceId = prevTrack?.getSettings?.()?.deviceId || null;
+
+    const openCameraTrack = async (targetFacing, avoidDeviceId = null) => {
+      // 1) Preferred exact facingMode (no hard max:640 so rear multi-lens cameras never reject)
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { exact: targetFacing },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 20, max: 30 },
+          },
+          audio: false,
+        });
+        const t = s.getVideoTracks()[0];
+        if (t) return t;
+      } catch {}
+
+      // 2) Relaxed ideal facingMode
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: targetFacing },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          },
+          audio: false,
+        });
+        const t = s.getVideoTracks()[0];
+        const newId = t?.getSettings?.()?.deviceId || null;
+        if (t && (!avoidDeviceId || !newId || newId !== avoidDeviceId)) return t;
+        if (t) {
+          t.stop();
+        }
+      } catch {}
+
+      // 3) Explicit deviceId fallback (handles Samsung / Oppo / Vivo multi-camera HAL quirks)
+      try {
+        if (navigator.mediaDevices.enumerateDevices) {
+          const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+          if (devices.length >= 2) {
+            const wantBack = targetFacing === 'environment';
+            const matchByLabel = devices.find((d) => {
+              const lbl = (d.label || '').toLowerCase();
+              return wantBack
+                ? (lbl.includes('back') || lbl.includes('rear') || lbl.includes('environment'))
+                : (lbl.includes('front') || lbl.includes('user') || lbl.includes('selfie'));
+            });
+            const pick = (matchByLabel && matchByLabel.deviceId !== avoidDeviceId)
+              ? matchByLabel
+              : devices.find((d) => d.deviceId && d.deviceId !== avoidDeviceId) || devices[0];
+            if (pick?.deviceId) {
+              const s = await navigator.mediaDevices.getUserMedia({
+                video: { deviceId: { exact: pick.deviceId } },
+                audio: false,
+              });
+              const t = s.getVideoTracks()[0];
+              if (t) return t;
+            }
+          }
+        }
+      } catch {}
+
+      // 4) Last-resort plain video stream
+      const s = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      const t = s.getVideoTracks()[0];
+      if (!t) throw new Error('No video track');
+      return t;
+    };
+
+    const applyVideoTrack = async (newTrack, facing) => {
       newTrack.enabled = !camOffRef.current;
 
-      // Replace track on every active RTCPeerConnection
+      // Replace video track across ALL peers (use transceivers so even null/ended tracks match!)
       for (const [, conn] of pcsRef.current.entries()) {
-        const sender = conn.getSenders().find((s) => s.track?.kind === 'video');
-        if (sender) await sender.replaceTrack(newTrack);
+        const videoTransceiver = conn.getTransceivers?.().find(
+          (tr) => tr.receiver?.track?.kind === 'video' || tr.sender?.track?.kind === 'video'
+        );
+        const sender = videoTransceiver?.sender || conn.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) {
+          try { await sender.replaceTrack(newTrack); } catch {}
+        }
       }
 
-      // Stop old video tracks and swap into local stream
+      const audioTracks = localStreamRef.current ? localStreamRef.current.getAudioTracks() : [];
+      localStreamRef.current = new MediaStream([...audioTracks, newTrack]);
+      facingModeRef.current = facing;
+      setFacingMode(facing);
+      setLocalVideoStream(localStreamRef.current);
+    };
+
+    try {
+      // CRITICAL FOR ANDROID / SAMSUNG: Release the active camera lens FIRST before opening the other lens!
       const oldTracks = localStreamRef.current.getVideoTracks();
       oldTracks.forEach((t) => {
-        localStreamRef.current.removeTrack(t);
-        t.stop();
+        try { localStreamRef.current.removeTrack(t); } catch {}
+        try { t.stop(); } catch {}
       });
-      localStreamRef.current.addTrack(newTrack);
-      facingModeRef.current = nextFacing;
-      setFacingMode(nextFacing);
-      setLocalVideoStream(new MediaStream(localStreamRef.current.getTracks()));
-    } catch {
-      notify('Is device par dusra camera switch nahi ho paya.');
+      // Give mobile camera HAL a brief moment to fully release hardware
+      await new Promise((r) => setTimeout(r, 180));
+
+      let nextTrack = null;
+      try {
+        nextTrack = await openCameraTrack(nextFacing, prevDeviceId);
+        await applyVideoTrack(nextTrack, nextFacing);
+      } catch {
+        // Recover previous camera so user is NEVER stuck on "Starting camera…"
+        try {
+          const recovered = await openCameraTrack(prevFacing, null);
+          await applyVideoTrack(recovered, prevFacing);
+          notify('Is device par dusra camera switch nahi ho paya — purana camera wapas on kar diya.');
+        } catch {
+          notify('Camera busy hai — 1 sec baad camera off/on try karo.');
+        }
+      }
+    } finally {
+      switchingCamRef.current = false;
     }
   }, [notify]);
 
@@ -1307,9 +1402,13 @@ function VideoTile({
     // Only reassign srcObject when stream instance actually changes (prevents mobile decoder black flash)
     if (el.srcObject !== stream) {
       el.srcObject = stream;
+      setHasFrames(false);
     }
+    let alive = true;
     const markLive = () => {
-      if (el.videoWidth > 0 && el.videoHeight > 0) setHasFrames(true);
+      if (alive && el.videoWidth > 0 && el.videoHeight > 0) {
+        setHasFrames(true);
+      }
     };
     el.onloadedmetadata = () => {
       el.play().catch(() => {});
@@ -1319,8 +1418,23 @@ function VideoTile({
     el.onplaying = markLive;
     el.onresize = markLive;
     el.play().catch(() => {});
-    if (el.videoWidth > 0) setHasFrames(true);
+    markLive();
+
+    // Safety poll for Samsung Internet / Android WebView where onplaying can fire late after camera flip
+    let checks = 0;
+    const pollIv = setInterval(() => {
+      checks += 1;
+      if (el.videoWidth > 0 && el.videoHeight > 0) {
+        setHasFrames(true);
+        clearInterval(pollIv);
+      } else if (checks >= 20) {
+        clearInterval(pollIv);
+      }
+    }, 150);
+
     return () => {
+      alive = false;
+      clearInterval(pollIv);
       el.onloadedmetadata = null;
       el.onloadeddata = null;
       el.onplaying = null;

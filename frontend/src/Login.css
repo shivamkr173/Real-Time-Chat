@@ -91,17 +91,16 @@
   margin-bottom: 18px;
 }
 .brand-icon {
-  width: 36px;
-  height: 36px;
-  background: linear-gradient(135deg, rgba(45, 212, 191, 0.18) 0%, rgba(14, 116, 144, 0.18) 100%);
-  border: 1px solid rgba(45, 212, 191, 0.32);
-  border-radius: 11px;
+  width: 38px;
+  height: 38px;
+  background: transparent;
+  border: none;
+  border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--accent, #2dd4bf);
   flex-shrink: 0;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  filter: drop-shadow(0 6px 14px rgba(20, 184, 166, 0.22));
 }
 .brand-name {
   font-family: var(--font-head);

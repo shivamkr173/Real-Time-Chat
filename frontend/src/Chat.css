@@ -2023,22 +2023,21 @@
   z-index: 30;
 }
 .nav-rail-brand {
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-family: var(--font-head);
-  font-size: 18px;
-  font-weight: 800;
-  background: linear-gradient(135deg, #2dd4bf, #0f766e);
-  color: #06211e;
+  background: transparent;
   cursor: pointer;
-  box-shadow: 0 4px 14px rgba(45, 212, 191, 0.28);
-  transition: transform 0.14s ease;
+  filter: drop-shadow(0 6px 14px rgba(20, 184, 166, 0.22));
+  transition: transform 0.16s ease, filter 0.16s ease;
 }
-.nav-rail-brand:hover { transform: scale(1.05); }
+.nav-rail-brand:hover {
+  transform: scale(1.06);
+  filter: drop-shadow(0 8px 18px rgba(45, 212, 191, 0.32));
+}
 .nav-rail-items,
 .nav-rail-bottom {
   display: flex;

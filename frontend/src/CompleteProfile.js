@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { apiFetch } from './api';
 import { ensureKeyPair } from './crypto';
+import KrccLogo from './KrccLogo';
 import './Login.css';
 
 const GENDERS = ['Male', 'Female', 'Other', 'Prefer not to say'];
@@ -75,9 +76,7 @@ export default function CompleteProfile({ token, user, room, onComplete, onLogou
         <div className="login-top-row">
           <div className="login-brand">
             <div className="brand-icon">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-              </svg>
+              <KrccLogo size={38} />
             </div>
             <span className="brand-name">KRCC</span>
           </div>

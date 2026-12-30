@@ -7,6 +7,7 @@ import { PostComposer, PostCard } from './PostCard';
 import NotificationsPanel from './NotificationsPanel';
 import SearchPage from './SearchPage';
 import ProfilePage from './ProfilePage';
+import KrccLogo from './KrccLogo';
 import {
   IcoLock,
   IcoUsers,
@@ -2059,7 +2060,7 @@ export default function ChatRoom({
         {/* Desktop Left Vertical Rail */}
         <nav className="nav-rail" aria-label="Primary navigation">
           <div className="nav-rail-brand" onClick={() => goToTab('home')} title="KRCC">
-            K
+            <KrccLogo size={40} />
           </div>
 
           <div className="nav-rail-items">
@@ -2174,6 +2175,7 @@ export default function ChatRoom({
                 </>
               ) : mainTab === 'home' ? (
                 <div className="room-info">
+                  <KrccLogo size={26} />
                   <span className="ig-wordmark">KRCC</span>
                   <span className="ig-wordmark-sub">Feed</span>
                 </div>

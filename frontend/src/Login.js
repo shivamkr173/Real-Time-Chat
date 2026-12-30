@@ -3,6 +3,7 @@ import socket from './socket';
 import { apiFetch } from './api';
 import { ensureKeyPair } from './crypto';
 import { IcoLock } from './Icons';
+import KrccLogo from './KrccLogo';
 import './Login.css';
 
 const PRESET_ROOMS = ['general', 'dev-talk', 'design', 'gaming', 'random'];
@@ -361,12 +362,7 @@ export default function Login({ onLogin }) {
       <div className="login-card">
         <div className="login-brand">
           <div className="brand-icon">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <path
-                d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
-                stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
-              />
-            </svg>
+            <KrccLogo size={38} />
           </div>
           <span className="brand-name">KRCC</span>
           <span className={`conn-pill ${connected ? 'on' : 'off'}`}>

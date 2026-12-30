@@ -6,6 +6,7 @@ import Login from './Login';
 import CompleteProfile from './CompleteProfile';
 import ChatRoom from './ChatRoom';
 import AdminPanel from './AdminPanel';
+import KrccLogo from './KrccLogo';
 import './App.css';
 
 const SESSION_CACHE_KEY = 'krcc_session_cache';
@@ -274,12 +275,7 @@ export default function App() {
         <div className="krcc-boot-mark">
           <div className="krcc-boot-ring" />
           <div className="krcc-boot-icon">
-            <svg width="22" height="22" viewBox="0 0 32 32" fill="none">
-              <path
-                d="M9 11.5C9 9.57 10.57 8 12.5 8h7C21.43 8 23 9.57 23 11.5v5c0 1.93-1.57 3.5-3.5 3.5H15l-4.5 3.5V20c-.85-.32-1.5-1.15-1.5-2.1v-6.4z"
-                fill="#f1f5f9"
-              />
-            </svg>
+            <KrccLogo size={48} />
           </div>
         </div>
       </div>

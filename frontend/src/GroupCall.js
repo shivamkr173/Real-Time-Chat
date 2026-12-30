@@ -667,11 +667,18 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
 
     if (localStreamRef.current) {
       const existingTrackIds = new Set(conn.getSenders().map((s) => s.track?.id).filter(Boolean));
+      const activeScreenTrack = screenSharingRef.current
+        ? screenStreamRef.current?.getVideoTracks?.().find((t) => t.readyState === 'live')
+        : null;
       localStreamRef.current.getTracks().forEach((t) => {
+        if (t.kind === 'video' && activeScreenTrack) return;
         if (!existingTrackIds.has(t.id)) {
           conn.addTrack(t, localStreamRef.current);
         }
       });
+      if (activeScreenTrack && !existingTrackIds.has(activeScreenTrack.id)) {
+        conn.addTrack(activeScreenTrack, screenStreamRef.current);
+      }
     }
 
     pcsRef.current.set(peer, conn);
@@ -776,7 +783,27 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         await fetchIceServers(2000);
       }
       const reqType = callType === 'video' ? 'video' : 'audio';
+      const startToken = `call-start-${Date.now()}`;
+      pendingIncomingRef.current = { __outgoingToken: startToken };
+      setCallState({
+        status: 'calling',
+        callId: null,
+        type: reqType,
+        from: myUsernameRef.current,
+        target,
+        participants: [myUsernameRef.current],
+        invited: [target],
+        participantProfiles: {},
+        isGroupAdd: false,
+      });
+
       const { stream } = await acquireMedia(reqType, 'user', false);
+      // If user hung up or another call took over during permission prompt, stop tracks immediately!
+      if (pendingIncomingRef.current?.__outgoingToken !== startToken) {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        return;
+      }
+      pendingIncomingRef.current = null;
       callTypeRef.current = reqType;
       localStreamRef.current = stream;
       setLocalVideoStream(stream);
@@ -795,18 +822,6 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         callType: reqType,
         room,
       });
-
-      setCallState({
-        status: 'calling',
-        callId: null,
-        type: reqType,
-        from: myUsernameRef.current,
-        target,
-        participants: [myUsernameRef.current],
-        invited: [target],
-        participantProfiles: {},
-        isGroupAdd: false,
-      });
     } catch (err) {
       notify('Mic/Camera access failed: ' + err.message);
       cleanup();
@@ -815,19 +830,26 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
 
   const acceptCall = useCallback(async () => {
     const incoming = pendingIncomingRef.current;
-    if (!incoming || acceptingRef.current) return;
+    if (!incoming || !incoming.callId || acceptingRef.current) return;
     acceptingRef.current = true;
+    const expectedCallId = incoming.callId;
     getRingAudioCtx();
     requestNotificationPermissionSafe();
     try {
       if (!hasTurnRef.current) {
         await fetchIceServers(2000);
       }
+      if (pendingIncomingRef.current?.callId !== expectedCallId) return;
       const reqType = incoming.callType === 'video' ? 'video' : 'audio';
       callTypeRef.current = reqType;
-      callIdRef.current = incoming.callId;
+      callIdRef.current = expectedCallId;
       // NEVER auto-decline on Accept if mic/cam is busy on laptop — join listen-only instead!
       const { stream, noMic } = await acquireMedia(reqType, 'user', true);
+      // If caller cancelled or call timed out while user answered permission prompt, release hardware immediately!
+      if (pendingIncomingRef.current?.callId !== expectedCallId || callIdRef.current !== expectedCallId) {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        return;
+      }
       localStreamRef.current = stream;
       setLocalVideoStream(stream.getTracks().length ? stream : null);
       const hasCam = stream.getVideoTracks().length > 0;
@@ -840,7 +862,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       setFacingMode('user');
       setMinimized(false);
 
-      socket.send({ type: 'CALL_JOIN', callId: incoming.callId });
+      socket.send({ type: 'CALL_JOIN', callId: expectedCallId });
     } catch (err) {
       notify('Call join error: ' + err.message);
       cleanup();
@@ -894,6 +916,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     if (switchingCamRef.current) return;
     switchingCamRef.current = true;
 
+    const activeCallId = callIdRef.current;
     const prevFacing = facingModeRef.current;
     const nextFacing = prevFacing === 'user' ? 'environment' : 'user';
     const prevTrack = localStreamRef.current.getVideoTracks()[0] || null;
@@ -939,22 +962,31 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
           const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
           if (devices.length >= 2) {
             const wantBack = targetFacing === 'environment';
-            const matchByLabel = devices.find((d) => {
+            const badLens = (lbl) => /ultra|macro|depth|tele|bokeh|ir\b|virtual|obs/i.test(lbl);
+            const candidates = devices.filter((d) => {
               const lbl = (d.label || '').toLowerCase();
+              if (badLens(lbl)) return false;
               return wantBack
                 ? (lbl.includes('back') || lbl.includes('rear') || lbl.includes('environment'))
                 : (lbl.includes('front') || lbl.includes('user') || lbl.includes('selfie'));
             });
-            const pick = (matchByLabel && matchByLabel.deviceId !== avoidDeviceId)
-              ? matchByLabel
-              : devices.find((d) => d.deviceId && d.deviceId !== avoidDeviceId) || devices[0];
+            // Prefer primary rear lens ("camera2 0" / "main" / first matching non-avoided lens)
+            const preferredBack = wantBack
+              ? candidates.find((d) => /camera2?\s*0\b|main|wide/i.test(d.label || '') && d.deviceId !== avoidDeviceId)
+              : null;
+            const pick = preferredBack
+              || candidates.find((d) => d.deviceId && d.deviceId !== avoidDeviceId)
+              || devices.find((d) => d.deviceId && d.deviceId !== avoidDeviceId && !badLens(d.label || ''))
+              || devices.find((d) => d.deviceId && d.deviceId !== avoidDeviceId)
+              || devices[0];
             if (pick?.deviceId) {
               const s = await navigator.mediaDevices.getUserMedia({
                 video: { deviceId: { exact: pick.deviceId } },
                 audio: false,
               });
               const t = s.getVideoTracks()[0];
-              if (t) return t;
+              if (t && t.readyState === 'live') return t;
+              if (t) t.stop();
             }
           }
         }
@@ -968,6 +1000,11 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     };
 
     const applyVideoTrack = async (newTrack, facing) => {
+      // If call ended while waiting for camera HAL, immediately release hardware!
+      if (!localStreamRef.current || callIdRef.current !== activeCallId) {
+        try { newTrack.stop(); } catch {}
+        return;
+      }
       newTrack.enabled = !camOffRef.current;
 
       // Replace video track across ALL peers (use transceivers so even null/ended tracks match!)
@@ -981,7 +1018,11 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         }
       }
 
-      const audioTracks = localStreamRef.current ? localStreamRef.current.getAudioTracks() : [];
+      if (!localStreamRef.current || callIdRef.current !== activeCallId) {
+        try { newTrack.stop(); } catch {}
+        return;
+      }
+      const audioTracks = localStreamRef.current.getAudioTracks();
       localStreamRef.current = new MediaStream([...audioTracks, newTrack]);
       facingModeRef.current = facing;
       setFacingMode(facing);
@@ -997,12 +1038,14 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       });
       // Give mobile camera HAL a brief moment to fully release hardware
       await new Promise((r) => setTimeout(r, 180));
+      if (!localStreamRef.current || callIdRef.current !== activeCallId) return;
 
       let nextTrack = null;
       try {
         nextTrack = await openCameraTrack(nextFacing, prevDeviceId);
         await applyVideoTrack(nextTrack, nextFacing);
       } catch {
+        if (!localStreamRef.current || callIdRef.current !== activeCallId) return;
         // Recover previous camera so user is NEVER stuck on "Starting camera…"
         try {
           const recovered = await openCameraTrack(prevFacing, null);
@@ -1032,26 +1075,30 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
 
     const camTrack = cameraTrackBackupRef.current;
     cameraTrackBackupRef.current = null;
-
-    if (camTrack && camTrack.readyState === 'live') {
+    const hasLiveCam = Boolean(camTrack && camTrack.readyState === 'live');
+    if (hasLiveCam) {
       camTrack.enabled = !camOffRef.current;
-      for (const [, conn] of pcsRef.current.entries()) {
-        const videoTransceiver = conn.getTransceivers?.().find(
-          (tr) => tr.receiver?.track?.kind === 'video' || tr.sender?.track?.kind === 'video'
-        );
-        const sender = videoTransceiver?.sender || conn.getSenders().find((s) => s.track?.kind === 'video');
-        if (sender) {
-          try { await sender.replaceTrack(camTrack); } catch {}
-        }
-      }
-      if (localStreamRef.current) {
-        const audioTracks = localStreamRef.current.getAudioTracks();
-        setLocalVideoStream(new MediaStream([...audioTracks, camTrack]));
-      }
-    } else if (localStreamRef.current) {
-      setLocalVideoStream(new MediaStream(localStreamRef.current.getTracks()));
+    } else {
+      camOffRef.current = true;
+      setIsCamOff(true);
     }
-    sendMediaState(mutedRef.current, camOffRef.current, false);
+
+    // Restore camera OR clear sender track (null) so peers don't freeze on the last shared frame!
+    for (const [, conn] of pcsRef.current.entries()) {
+      const videoTransceiver = conn.getTransceivers?.().find(
+        (tr) => tr.receiver?.track?.kind === 'video' || tr.sender?.track?.kind === 'video'
+      );
+      const sender = videoTransceiver?.sender || conn.getSenders().find((s) => s.track?.kind === 'video');
+      if (sender) {
+        try { await sender.replaceTrack(hasLiveCam ? camTrack : null); } catch {}
+      }
+    }
+
+    if (localStreamRef.current) {
+      const audioTracks = localStreamRef.current.getAudioTracks();
+      setLocalVideoStream(new MediaStream(hasLiveCam ? [...audioTracks, camTrack] : audioTracks));
+    }
+    sendMediaState(mutedRef.current, hasLiveCam ? camOffRef.current : true, false);
     notify('Screen share stopped');
   }, [notify, sendMediaState]);
 
@@ -1064,6 +1111,8 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       notify('Mobile browsers (Samsung Internet / Chrome / Safari) screen share block karte hain — screen share laptop/desktop browser par use karein.');
       return;
     }
+    const activeCallId = callIdRef.current;
+    if (!activeCallId) return;
     try {
       let displayStream = null;
       try {
@@ -1081,6 +1130,10 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
           video: true,
           audio: false,
         });
+      }
+      if (!callIdRef.current || callIdRef.current !== activeCallId) {
+        displayStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        return;
       }
       const screenTrack = displayStream.getVideoTracks()[0];
       if (!screenTrack) return;
@@ -1247,6 +1300,9 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         try {
           const cid = data.callId || callIdRef.current;
           const conn = getOrCreatePC(data.from, cid);
+          if (conn.signalingState !== 'stable') {
+            try { await conn.setLocalDescription({ type: 'rollback' }); } catch {}
+          }
           await conn.setRemoteDescription(new RTCSessionDescription(data.offer));
           remoteSetRef.current.set(data.from, true);
           await flushIceFor(data.from);
@@ -1270,7 +1326,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         if (!data.from || !data.answer) return;
         if (data.callId && callIdRef.current && data.callId !== callIdRef.current) return;
         const conn = pcsRef.current.get(data.from);
-        if (!conn) return;
+        if (!conn || conn.signalingState !== 'have-local-offer') return;
         try {
           await conn.setRemoteDescription(new RTCSessionDescription(data.answer));
           remoteSetRef.current.set(data.from, true);
@@ -1535,13 +1591,32 @@ function PeerAudioElement({ stream, streamRev = 0 }) {
   const audioRef = useRef(null);
   useEffect(() => {
     const el = audioRef.current;
-    if (!el) return;
+    if (!el) return undefined;
     if (!stream) {
       if (el.srcObject) el.srcObject = null;
-      return;
+      return undefined;
     }
     if (el.srcObject !== stream) el.srcObject = stream;
-    el.play().catch(() => {});
+    let cancelled = false;
+    let cleanup = null;
+    el.play().catch(() => {
+      if (cancelled) return;
+      const retry = () => {
+        el.play().catch(() => {});
+        if (cleanup) cleanup();
+      };
+      cleanup = () => {
+        window.removeEventListener('pointerdown', retry);
+        window.removeEventListener('click', retry);
+        cleanup = null;
+      };
+      window.addEventListener('pointerdown', retry, { passive: true });
+      window.addEventListener('click', retry, { passive: true });
+    });
+    return () => {
+      cancelled = true;
+      if (cleanup) cleanup();
+    };
   }, [stream, streamRev]);
   return <audio ref={audioRef} autoPlay playsInline style={{ display: 'none' }} />;
 }
@@ -1774,6 +1849,7 @@ export function GroupCallOverlay({
                   isVideoCall={true}
                   muted={peerMedia[remotePeers[0]]?.muted}
                   camOff={peerMedia[remotePeers[0]]?.camOff}
+                  screenSharing={peerMedia[remotePeers[0]]?.screenSharing}
                   mini
                 />
               ) : (
@@ -2005,7 +2081,7 @@ export function GroupCallOverlay({
                         </div>
                       ))}
                       <div className="gc-audio-card is-self">
-                        <CallAvatar name={myUsername} size={68} />
+                        <CallAvatar name={myUsername} src={profiles[myUsername]?.avatar} size={68} />
                         <span className="gc-audio-name">You</span>
                         {isMuted && <span className="gc-audio-muted">Muted</span>}
                       </div>

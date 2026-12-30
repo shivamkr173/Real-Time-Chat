@@ -1,12 +1,54 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import socket from './socket';
 import { apiFetch } from './api';
-import { ensureKeyPair, keysMatch } from './crypto';
+import { ensureKeyPair, getCachedKeyPair, keysMatch } from './crypto';
 import Login from './Login';
 import CompleteProfile from './CompleteProfile';
 import ChatRoom from './ChatRoom';
 import AdminPanel from './AdminPanel';
 import './App.css';
+
+const SESSION_CACHE_KEY = 'krcc_session_cache';
+
+function saveSessionCache({ user, rooms, blockedWords }) {
+  try {
+    sessionStorage.setItem(
+      SESSION_CACHE_KEY,
+      JSON.stringify({ user, rooms: rooms || [], blockedWords: blockedWords || [] })
+    );
+  } catch {}
+}
+
+function clearStoredSession() {
+  sessionStorage.removeItem('krcc_token');
+  sessionStorage.removeItem('krcc_room');
+  sessionStorage.removeItem(SESSION_CACHE_KEY);
+}
+
+function readCachedSession() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('resetToken')) return null;
+    const savedToken = sessionStorage.getItem('krcc_token');
+    if (!savedToken) return null;
+    const raw = sessionStorage.getItem(SESSION_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.user?.username) return null;
+    const savedRoom = sessionStorage.getItem('krcc_room') || 'general';
+    const keyBundle = getCachedKeyPair(parsed.user.username);
+    return {
+      token: savedToken,
+      user: parsed.user,
+      rooms: parsed.rooms || [],
+      blockedWords: parsed.blockedWords || [],
+      room: savedRoom,
+      keyBundle,
+    };
+  } catch {
+    return null;
+  }
+}
 
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -61,9 +103,15 @@ class ErrorBoundary extends React.Component {
 }
 
 export default function App() {
-  const [session, setSession] = useState(null); // { token, user, rooms, blockedWords, room, keyBundle }
+  const [initialBoot] = useState(() => {
+    const cached = readCachedSession();
+    const params = new URLSearchParams(window.location.search);
+    const hasToken = !params.get('resetToken') && Boolean(sessionStorage.getItem('krcc_token'));
+    return { cached, booting: Boolean(hasToken && !cached) };
+  });
+  const [session, setSession] = useState(initialBoot.cached); // { token, user, rooms, blockedWords, room, keyBundle }
   const [view, setView] = useState('chat'); // 'chat' | 'admin'
-  const [booting, setBooting] = useState(true);
+  const [booting, setBooting] = useState(initialBoot.booting);
 
   const connectSocketSession = useCallback((token, room, publicKeyJwk) => {
     const payloads = [
@@ -75,18 +123,26 @@ export default function App() {
     socket.send(payloads[1]);
   }, []);
 
-  // Restore tab-scoped session on reload (supports independent accounts per tab!)
+  // Restore tab-scoped session instantly from cache & verify silently in background
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('resetToken')) {
       setBooting(false);
-      return;
+      return undefined;
     }
     const savedToken = sessionStorage.getItem('krcc_token');
     const savedRoom = sessionStorage.getItem('krcc_room') || 'general';
     if (!savedToken) {
       setBooting(false);
-      return;
+      return undefined;
+    }
+
+    let cancelled = false;
+    let connectedEarly = false;
+    const cached = initialBoot.cached;
+    if (cached && cached.user.profileCompleted !== false && cached.keyBundle?.publicKeyJwk) {
+      connectSocketSession(savedToken, savedRoom, cached.keyBundle.publicKeyJwk);
+      connectedEarly = true;
     }
 
     (async () => {
@@ -100,26 +156,44 @@ export default function App() {
             body: { publicKey: keyBundle.publicKeyJwk },
           }).catch(() => {});
         }
-        // Only connect chat WebSocket AFTER profile is completed!
-        if (data.user.profileCompleted !== false) {
-          connectSocketSession(savedToken, savedRoom, keyBundle?.publicKeyJwk);
-        }
-        setSession({
+        if (cancelled) return;
+        const freshSession = {
           token: savedToken,
           user: data.user,
           rooms: data.rooms || [],
           blockedWords: data.blockedWords || [],
           room: savedRoom,
           keyBundle,
-        });
-      } catch {
-        sessionStorage.removeItem('krcc_token');
-        sessionStorage.removeItem('krcc_room');
+        };
+        saveSessionCache(freshSession);
+        // Only connect chat WebSocket AFTER profile is completed; avoid duplicate AUTH if connected early with same key
+        if (data.user.profileCompleted !== false) {
+          const sameKey = connectedEarly && keysMatch(cached?.keyBundle?.publicKeyJwk, keyBundle?.publicKeyJwk);
+          if (!sameKey) {
+            connectSocketSession(savedToken, savedRoom, keyBundle?.publicKeyJwk);
+          }
+        } else if (connectedEarly) {
+          socket.clearRejoinPayloads();
+          socket.send({ type: 'LOGOUT' });
+        }
+        setSession(freshSession);
+      } catch (err) {
+        if (cancelled) return;
+        if (err?.status === 401 || err?.status === 403 || !cached) {
+          clearStoredSession();
+          socket.clearRejoinPayloads();
+          if (connectedEarly) socket.send({ type: 'LOGOUT' });
+          setSession(null);
+        }
       } finally {
-        setBooting(false);
+        if (!cancelled) setBooting(false);
       }
     })();
-  }, [connectSocketSession]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [connectSocketSession, initialBoot.cached]);
 
   const handleLogout = useCallback(() => {
     const savedToken = sessionStorage.getItem('krcc_token');
@@ -128,8 +202,7 @@ export default function App() {
     }
     socket.clearRejoinPayloads();
     socket.send({ type: 'LOGOUT' });
-    sessionStorage.removeItem('krcc_token');
-    sessionStorage.removeItem('krcc_room');
+    clearStoredSession();
     setSession(null);
     setView('chat');
   }, []);
@@ -140,10 +213,20 @@ export default function App() {
       handleLogout();
     });
     const offRole = socket.on('ROLE_UPDATED', (d) => {
-      setSession((prev) => (prev ? { ...prev, user: { ...prev.user, role: d.role } } : prev));
+      setSession((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, user: { ...prev.user, role: d.role } };
+        saveSessionCache(next);
+        return next;
+      });
     });
     const offProfile = socket.on('PROFILE_INCOMPLETE', () => {
-      setSession((prev) => (prev ? { ...prev, user: { ...prev.user, profileCompleted: false } } : prev));
+      setSession((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, user: { ...prev.user, profileCompleted: false } };
+        saveSessionCache(next);
+        return next;
+      });
     });
     return () => {
       offForce();
@@ -155,6 +238,7 @@ export default function App() {
   const handleLogin = (authData) => {
     sessionStorage.setItem('krcc_token', authData.token);
     sessionStorage.setItem('krcc_room', authData.room);
+    saveSessionCache(authData);
     if (authData.user?.profileCompleted !== false) {
       connectSocketSession(authData.token, authData.room, authData.keyBundle?.publicKeyJwk);
     }
@@ -165,6 +249,7 @@ export default function App() {
   const handleProfileCompleted = (authData) => {
     sessionStorage.setItem('krcc_token', authData.token);
     sessionStorage.setItem('krcc_room', authData.room);
+    saveSessionCache(authData);
     connectSocketSession(authData.token, authData.room, authData.keyBundle?.publicKeyJwk);
     setSession(authData);
     setView('chat');
@@ -185,19 +270,18 @@ export default function App() {
 
   if (booting) {
     return (
-      <div
-        style={{
-          minHeight: '100vh',
-          background: '#0e1014',
-          color: '#949eb0',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          fontSize: 13.5,
-          fontFamily: "'Inter', 'Plus Jakarta Sans', system-ui, sans-serif",
-        }}
-      >
-        Restoring encrypted session…
+      <div className="krcc-boot-loader" aria-label="Loading">
+        <div className="krcc-boot-mark">
+          <div className="krcc-boot-ring" />
+          <div className="krcc-boot-icon">
+            <svg width="22" height="22" viewBox="0 0 32 32" fill="none">
+              <path
+                d="M9 11.5C9 9.57 10.57 8 12.5 8h7C21.43 8 23 9.57 23 11.5v5c0 1.93-1.57 3.5-3.5 3.5H15l-4.5 3.5V20c-.85-.32-1.5-1.15-1.5-2.1v-6.4z"
+                fill="#f1f5f9"
+              />
+            </svg>
+          </div>
+        </div>
       </div>
     );
   }

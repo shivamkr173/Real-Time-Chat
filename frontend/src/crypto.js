@@ -38,6 +38,13 @@ function readBundle(storageKey) {
   return null;
 }
 
+export function getCachedKeyPair(username) {
+  if (!isCryptoAvailable() || !username) return null;
+  const trimmed = String(username).trim();
+  if (!trimmed) return null;
+  return readBundle(`krcc_e2ee_${trimmed.toLowerCase()}`) || readBundle(`krcc_e2ee_${trimmed}`);
+}
+
 export async function ensureKeyPair(username, legacyAlias = null) {
   if (!isCryptoAvailable() || !username) return null;
   const canonicalKey = `krcc_e2ee_${username.trim().toLowerCase()}`;

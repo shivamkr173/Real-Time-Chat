@@ -22,32 +22,33 @@ class ErrorBoundary extends React.Component {
         <div
           style={{
             minHeight: '100vh',
-            background: '#0a0c12',
-            color: '#e2e8f0',
+            background: '#0e1014',
+            color: '#f1f3f6',
             display: 'flex',
             flexDirection: 'column',
             alignItems: 'center',
             justifyContent: 'center',
             padding: 24,
             textAlign: 'center',
-            fontFamily: 'sans-serif',
+            fontFamily: "'Inter', 'Plus Jakarta Sans', system-ui, sans-serif",
             gap: 14,
           }}
         >
-          <h2 style={{ margin: 0 }}>Something went wrong</h2>
-          <p style={{ color: '#94a3b8', maxWidth: 420, margin: 0, fontSize: 13 }}>
+          <h2 style={{ margin: 0, fontFamily: "'Plus Jakarta Sans', sans-serif", fontWeight: 700 }}>Something went wrong</h2>
+          <p style={{ color: '#949eb0', maxWidth: 420, margin: 0, fontSize: 13.5, lineHeight: 1.5 }}>
             {String(this.state.error?.message || this.state.error)}
           </p>
           <button
             onClick={() => window.location.reload()}
             style={{
-              background: '#00d4ff',
-              color: '#06131c',
+              background: 'linear-gradient(135deg, #2dd4bf 0%, #14b8a6 100%)',
+              color: '#06211e',
               border: 'none',
-              padding: '10px 20px',
-              borderRadius: 10,
+              padding: '10px 22px',
+              borderRadius: 11,
               fontWeight: 700,
               cursor: 'pointer',
+              fontFamily: "'Plus Jakarta Sans', sans-serif",
             }}
           >
             Reload App
@@ -187,15 +188,16 @@ export default function App() {
       <div
         style={{
           minHeight: '100vh',
-          background: '#0a0c12',
-          color: '#7c8299',
+          background: '#0e1014',
+          color: '#949eb0',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          fontFamily: 'sans-serif',
+          fontSize: 13.5,
+          fontFamily: "'Inter', 'Plus Jakarta Sans', system-ui, sans-serif",
         }}
       >
-        Restoring encrypted session...
+        Restoring encrypted session…
       </div>
     );
   }

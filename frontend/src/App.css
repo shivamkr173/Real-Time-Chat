@@ -1,4 +1,65 @@
-@import url('https://fonts.googleapis.com/css2?family=Syne:wght@400;500;600;700;800&family=DM+Sans:ital,wght@0,300;0,400;0,500;1,400&display=swap');
+/* ═══════════════════════════════════════════════════
+   KRCC Chat — Unified Warm Obsidian Design System
+   Humanized typography · calm contrast · zero clutter
+   ═══════════════════════════════════════════════════ */
+
+:root {
+  /* Surfaces */
+  --bg-base:       #0e1014;
+  --bg-canvas:     #101318;
+  --bg-surface:    #141820;
+  --bg-elevated:   #1b202a;
+  --bg-hover:      #222835;
+  --bg-input:      #181c24;
+
+  /* Borders */
+  --border:        rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --border-accent: rgba(45, 212, 191, 0.36);
+
+  /* Brand & Accents (Warm Emerald-Teal — calm, trustworthy, high-contrast) */
+  --accent:        #2dd4bf;
+  --accent-strong: #14b8a6;
+  --accent-deep:   #0f766e;
+  --accent-dim:    rgba(45, 212, 191, 0.11);
+  --accent-glow:   rgba(45, 212, 191, 0.22);
+  --accent-ink:    #06211e;
+
+  /* Own Chat Bubble */
+  --bubble-own:    linear-gradient(140deg, #0f766e 0%, #0e7490 100%);
+  --bubble-own-sh: 0 2px 10px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+
+  /* Semantic */
+  --green:         #34d399;
+  --green-dim:     rgba(52, 211, 153, 0.12);
+  --red:           #f87171;
+  --red-dim:       rgba(248, 113, 113, 0.12);
+  --amber:         #fbbf24;
+  --amber-dim:     rgba(251, 191, 36, 0.12);
+
+  /* Text Hierarchy */
+  --text:          #f1f3f6;
+  --text-soft:     #cbd2dc;
+  --text-muted:    #949eb0;
+  --text-faint:    #677185;
+
+  /* Typography */
+  --font-head:     'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-body:     'Inter', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono:     'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Radii */
+  --radius-sm:     8px;
+  --radius:        12px;
+  --radius-lg:     16px;
+  --radius-xl:     22px;
+
+  /* Layout */
+  --header-h:      60px;
+  --footer-h:      70px;
+  --shadow-lg:     0 20px 56px rgba(0, 0, 0, 0.56);
+  --shadow-md:     0 10px 28px rgba(0, 0, 0, 0.38);
+}
 
 *, *::before, *::after {
   box-sizing: border-box;
@@ -10,10 +71,53 @@ html, body, #root {
   height: 100%;
   width: 100%;
   overflow: hidden;
+  background: var(--bg-base);
 }
 
 body {
-  background: #0a0c12;
-  font-family: 'DM Sans', sans-serif;
+  background: var(--bg-base);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+button, input, textarea, select {
+  font-family: inherit;
+  color: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid rgba(45, 212, 191, 0.55);
+  outline-offset: 1px;
+}
+
+::selection {
+  background: rgba(45, 212, 191, 0.28);
+  color: #f8fafc;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.13);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
 }

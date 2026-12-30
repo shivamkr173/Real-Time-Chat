@@ -30,7 +30,7 @@ const CAT_KEYS = Object.keys(EMOJI_CATS);
 // ─────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────
-const COLORS = ['#00d4ff','#ff6b6b','#ffd93d','#6bcb77','#c77dff','#ff9f43','#48dbfb','#ff6b81','#a8edea'];
+const COLORS = ['#2dd4bf','#60a5fa','#fbbf24','#34d399','#fb923c','#38bdf8','#fb7185','#a3e635','#94a3b8'];
 function getColor(name = '') {
   let h = 0;
   for (let i = 0; i < name.length; i++) h = name.charCodeAt(i) + ((h << 5) - h);

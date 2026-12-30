@@ -4,7 +4,7 @@ import socket from './socket';
 import { PostComposer, PostCard } from './PostCard';
 import { IcoStar, IcoImage, IcoFile } from './Icons';
 
-export default function PostsPanel({ token, currentUser, onOpenProfile, showToast }) {
+export default function PostsPanel({ token, currentUser, onUserUpdate, onOpenProfile, showToast }) {
   const [posts, setPosts] = useState([]);
   const [filter, setFilter] = useState('all'); // all | highlighted | friends | mine
   const [loading, setLoading] = useState(true);
@@ -95,9 +95,13 @@ export default function PostsPanel({ token, currentUser, onOpenProfile, showToas
                 post={p}
                 token={token}
                 currentUser={currentUser}
+                onUserUpdate={onUserUpdate}
                 onOpenProfile={onOpenProfile}
                 showToast={showToast}
-                onUpdated={(updated) => setPosts((prev) => prev.map((x) => (x.id === updated.id ? updated : x)))}
+                onUpdated={(updated) => {
+                  if (updated.archived) setPosts((prev) => prev.filter((x) => x.id !== updated.id));
+                  else setPosts((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+                }}
                 onDeleted={(id) => setPosts((prev) => prev.filter((x) => x.id !== id))}
               />
             ))}

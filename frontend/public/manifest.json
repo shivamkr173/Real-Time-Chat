@@ -1,0 +1,28 @@
+{
+  "short_name": "KRCC Chat",
+  "name": "KRCC Chat — Private Real-Time Messaging",
+  "description": "End-to-End Encrypted messaging, friends, group video calls, and community highlights.",
+  "icons": [
+    {
+      "src": "/favicon-64.png",
+      "sizes": "64x64",
+      "type": "image/png"
+    },
+    {
+      "src": "/krcc-logo-192.png",
+      "type": "image/png",
+      "sizes": "192x192",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/krcc-logo-512.png",
+      "type": "image/png",
+      "sizes": "512x512",
+      "purpose": "any maskable"
+    }
+  ],
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#0e1014",
+  "background_color": "#0e1014"
+}

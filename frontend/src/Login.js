@@ -32,6 +32,8 @@ export default function Login({ onLogin }) {
   const [otp, setOtp] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [twoFaState, setTwoFaState] = useState({ username: '', challengeToken: '', maskedEmail: '' });
+  const [twoFaCode, setTwoFaCode] = useState('');
 
   // Room picker
   const [room, setRoom] = useState('general');
@@ -169,6 +171,17 @@ export default function Login({ onLogin }) {
           password,
         },
       });
+      if (data.requiresTwoFactor) {
+        setTwoFaState({
+          username: data.username || id,
+          challengeToken: data.challengeToken || '',
+          maskedEmail: data.maskedEmail || 'your email',
+        });
+        setTwoFaCode('');
+        setMode('twofactor');
+        setInfo(`2FA verification code sent to ${data.maskedEmail || 'your Gmail'}.`);
+        return;
+      }
       const canonicalUsername = data.user?.username || id.split('@')[0];
       const legacyAlias = id.includes('@') ? id.split('@')[0] : null;
       const userKeyBundle = await ensureKeyPair(canonicalUsername, legacyAlias);
@@ -187,6 +200,58 @@ export default function Login({ onLogin }) {
         setInfo('Enter the 6-digit OTP sent to your Gmail, or click Resend OTP.');
       }
       setError(err.message || 'Sign in failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyTwoFa = async () => {
+    const clean = twoFaCode.trim();
+    if (!clean) return setError('Enter the 6-digit email OTP or a backup recovery code.');
+    setError('');
+    setInfo('');
+    setLoading(true);
+    try {
+      const data = await apiFetch('/api/auth/login/verify-2fa', {
+        method: 'POST',
+        body: {
+          username: twoFaState.username,
+          challengeToken: twoFaState.challengeToken,
+          code: clean,
+        },
+      });
+      const canonicalUsername = data.user?.username || twoFaState.username;
+      const userKeyBundle = await ensureKeyPair(canonicalUsername);
+      if (userKeyBundle?.publicKeyJwk && data.token) {
+        apiFetch('/api/auth/public-key', {
+          method: 'POST',
+          token: data.token,
+          body: { publicKey: userKeyBundle.publicKeyJwk },
+        }).catch(() => {});
+      }
+      finishAuth({ ...data, _keyBundle: userKeyBundle });
+    } catch (err) {
+      setError(err.message || '2FA verification failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResendTwoFa = async () => {
+    setError('');
+    setInfo('');
+    setLoading(true);
+    try {
+      const data = await apiFetch('/api/auth/login/resend-2fa', {
+        method: 'POST',
+        body: {
+          username: twoFaState.username,
+          challengeToken: twoFaState.challengeToken,
+        },
+      });
+      setInfo(`New 2FA code sent to ${data.maskedEmail || twoFaState.maskedEmail}.`);
+    } catch (err) {
+      setError(err.message || 'Could not resend 2FA code.');
     } finally {
       setLoading(false);
     }
@@ -373,6 +438,7 @@ export default function Login({ onLogin }) {
 
         <h1 className="login-heading">
           {mode === 'login' && 'Welcome back'}
+          {mode === 'twofactor' && 'Two-Factor Check'}
           {mode === 'register' && 'Create account'}
           {mode === 'verify' && 'Verify Gmail'}
           {mode === 'forgot' && 'Reset password'}
@@ -380,6 +446,7 @@ export default function Login({ onLogin }) {
         </h1>
         <p className="login-sub">
           {mode === 'login' && 'Verified Gmail login for rooms, E2EE DMs, posts & calls.'}
+          {mode === 'twofactor' && `Enter the 6-digit code sent to ${twoFaState.maskedEmail || 'your email'}, or a recovery backup code.`}
           {mode === 'register' && 'Sign up with Gmail — OTP verification required to enter.'}
           {mode === 'verify' && 'Enter the 6-digit OTP sent to your Gmail address.'}
           {mode === 'forgot' && 'Enter your Gmail address to receive a reset OTP.'}
@@ -406,6 +473,40 @@ export default function Login({ onLogin }) {
         )}
 
         <div className="login-fields">
+          {mode === 'twofactor' && (
+            <div className="field-group">
+              <label className="field-label">6-digit OTP or Backup Code</label>
+              <input
+                className="field-input"
+                type="text"
+                autoFocus
+                placeholder="e.g. 123456 or ABCD-EFGH"
+                value={twoFaCode}
+                onChange={(e) => setTwoFaCode(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') handleVerifyTwoFa(); }}
+                maxLength={16}
+                style={{ letterSpacing: '0.14em', textAlign: 'center', fontWeight: 600 }}
+              />
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="text-link-btn"
+                  onClick={() => { setMode('login'); setTwoFaCode(''); setError(''); setInfo(''); }}
+                >
+                  ← Back to Sign In
+                </button>
+                <button
+                  type="button"
+                  className="text-link-btn"
+                  onClick={handleResendTwoFa}
+                  disabled={loading}
+                >
+                  Resend Code
+                </button>
+              </div>
+            </div>
+          )}
+
           {mode === 'login' && (
             <>
               <div className="field-group">
@@ -684,6 +785,7 @@ export default function Login({ onLogin }) {
             className={`join-btn ${loading ? 'loading' : ''}`}
             onClick={() => {
               if (mode === 'login') handleLogin();
+              else if (mode === 'twofactor') handleVerifyTwoFa();
               else if (mode === 'register') handleRegister();
               else if (mode === 'verify') handleVerifyOtp();
               else if (mode === 'forgot') handleForgotSend();
@@ -696,6 +798,7 @@ export default function Login({ onLogin }) {
             ) : (
               <span>
                 {mode === 'login' && 'Sign In & Enter →'}
+                {mode === 'twofactor' && 'Verify 2FA & Sign In →'}
                 {mode === 'register' && 'Create Account & Send OTP →'}
                 {mode === 'verify' && 'Verify Gmail & Sign In →'}
                 {mode === 'forgot' && 'Send Reset OTP →'}

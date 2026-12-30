@@ -302,6 +302,35 @@ async function sendAccountStatusEmail(to, name, username, title, details, appUrl
   return sendMail({ to, subject, html, text });
 }
 
+async function sendTwoFactorOtp(to, name, otp, purpose = 'login') {
+  const titles = {
+    login: 'Your KRCC Chat 2FA login code',
+    enable: 'Enable 2FA on your KRCC Chat account',
+    disable: 'Confirm disabling 2FA on KRCC Chat',
+    codes: 'Regenerate 2FA backup codes — KRCC Chat',
+  };
+  const descriptions = {
+    login: 'Enter this 6-digit verification code to finish signing in to your account:',
+    enable: 'Enter this 6-digit code in Settings to turn on Two-Factor Authentication (2FA):',
+    disable: 'Enter this 6-digit code to confirm turning off Two-Factor Authentication:',
+    codes: 'Enter this 6-digit code to generate a fresh set of 2FA recovery backup codes:',
+  };
+  const subject = titles[purpose] || titles.login;
+  const desc = descriptions[purpose] || descriptions.login;
+  const text = `Hi ${name || 'there'},\n\n${desc}\n\nCode: ${otp}\n\nThis code expires in 10 minutes. Never share it with anyone.`;
+  const html = wrapCard(
+    'KRCC Chat — Two-Factor Verification',
+    '#2dd4bf',
+    `<p style="font-size:14px;color:#cbd2dc">Hi <strong>${name || 'there'}</strong>,</p>
+     <p style="font-size:14px;color:#cbd2dc">${desc}</p>
+     <div style="margin:20px 0;padding:16px;text-align:center;background:#181c24;border-radius:10px;border:1px dashed #2dd4bf">
+       <span style="font-size:32px;letter-spacing:8px;font-weight:bold;color:#2dd4bf">${otp}</span>
+     </div>
+     <p style="font-size:12px;color:#949eb0">This code expires in 10 minutes. If you didn&apos;t request this, change your password right away.</p>`
+  );
+  return sendMail({ to, subject, html, text });
+}
+
 module.exports = {
   getMailProvider,
   isMailConfigured,
@@ -314,4 +343,5 @@ module.exports = {
   sendNewMessageEmail,
   sendProfileUpdatedEmail,
   sendAccountStatusEmail,
+  sendTwoFactorOtp,
 };

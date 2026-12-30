@@ -414,9 +414,57 @@ function kickSocketsBySessionIds(username, sids, reason) {
   }
 }
 
+const TWO_FA_TTL_MS = 10 * 60 * 1000;
+
+function maskEmail(email) {
+  const clean = String(email || '').trim();
+  const parts = clean.split('@');
+  if (parts.length !== 2) return clean;
+  const [local, domain] = parts;
+  if (local.length <= 2) return `${local[0] || '*'}***@${domain}`;
+  return `${local.slice(0, 2)}${'*'.repeat(Math.min(5, Math.max(2, local.length - 2)))}@${domain}`;
+}
+
+function generateBackupCodes(count = 8) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const codes = [];
+  for (let i = 0; i < count; i++) {
+    let seg = '';
+    const bytes = require('crypto').randomBytes(8);
+    for (let j = 0; j < 8; j++) {
+      seg += chars[bytes[j] % chars.length];
+    }
+    codes.push(`${seg.slice(0, 4)}-${seg.slice(4, 8)}`);
+  }
+  return codes;
+}
+
+function normalizeRecoveryCode(code) {
+  return String(code || '').trim().toUpperCase().replace(/\s+/g, '');
+}
+
+async function consumeBackupCodeIfValid(user, inputCode) {
+  const norm = normalizeRecoveryCode(inputCode);
+  const hashes = Array.isArray(user?.twoFactorBackupHashes) ? [...user.twoFactorBackupHashes] : [];
+  if (!norm || !hashes.length) return { matched: false, remainingHashes: hashes };
+  const idx = hashes.findIndex((h) => store.verifyOtpHash(norm, h));
+  if (idx === -1) return { matched: false, remainingHashes: hashes };
+  hashes.splice(idx, 1);
+  return { matched: true, remainingHashes: hashes };
+}
+
 async function pushNotification({ recipient, type, actor = '', actorName = '', message = '', postId = null, reactionType = null }) {
   if (!recipient) return null;
   try {
+    const recUser = await db.findUser(recipient);
+    const np = recUser?.notifPrefs || {};
+    if ((type === 'react' || type === 'comment') && np.posts === false) return null;
+    if ((type === 'friend_request' || type === 'friend_accept') && np.friends === false) return null;
+    if (type === 'login' && np.logins === false) return null;
+    if (actor && actor !== recipient && Array.isArray(recUser?.blockedUsers) && recUser.blockedUsers.includes(actor)) {
+      return null;
+    }
+
     const notification = await db.createNotification({
       recipient,
       type,
@@ -975,6 +1023,27 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
+    if (user.twoFactorEnabled) {
+      const challengeToken = require('crypto').randomBytes(24).toString('hex');
+      const otp = store.generateOtp();
+      const expiry = Date.now() + TWO_FA_TTL_MS;
+      await db.updateUser(user.username, {
+        twoFactorChallengeHash: store.hashOtp(challengeToken),
+        twoFactorChallengeExpiry: expiry,
+        twoFactorOtpHash: store.hashOtp(otp),
+        twoFactorOtpExpiry: expiry,
+        twoFactorOtpPurpose: 'login',
+      });
+      mailer.sendTwoFactorOtp(user.email, user.name, otp, 'login')
+        .catch((e) => console.error('2FA login OTP email failed:', e.message));
+      return res.json({
+        requiresTwoFactor: true,
+        challengeToken,
+        username: user.username,
+        maskedEmail: maskEmail(user.email),
+      });
+    }
+
     const patch = { lastSeen: Date.now() };
     if (publicKey) patch.publicKey = publicKey;
     const updatedUser = await db.updateUser(user.username, patch);
@@ -996,6 +1065,221 @@ app.post('/api/auth/login', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message || 'Login failed.' });
   }
+});
+
+app.post('/api/auth/login/verify-2fa', async (req, res) => {
+  try {
+    const { username, challengeToken, code, publicKey } = req.body || {};
+    const cleanCode = String(code || '').trim();
+    if (!username || !challengeToken || !cleanCode) {
+      return res.status(400).json({ error: 'Verification code is required.' });
+    }
+    const user = await db.findUserCI(String(username).trim());
+    if (!user || !user.twoFactorChallengeHash || !user.twoFactorChallengeExpiry || Date.now() > user.twoFactorChallengeExpiry) {
+      return res.status(401).json({ error: '2FA session expired. Please sign in again.' });
+    }
+    if (!store.verifyOtpHash(String(challengeToken), user.twoFactorChallengeHash)) {
+      return res.status(401).json({ error: 'Invalid 2FA session. Please sign in again.' });
+    }
+
+    let ok = false;
+    let remainingHashes = Array.isArray(user.twoFactorBackupHashes) ? user.twoFactorBackupHashes : [];
+    let usedBackup = false;
+
+    if (/^\d{6}$/.test(cleanCode) && user.twoFactorOtpHash && user.twoFactorOtpExpiry && Date.now() <= user.twoFactorOtpExpiry) {
+      ok = store.verifyOtpHash(cleanCode, user.twoFactorOtpHash);
+    }
+    if (!ok) {
+      const check = await consumeBackupCodeIfValid(user, cleanCode);
+      if (check.matched) {
+        ok = true;
+        usedBackup = true;
+        remainingHashes = check.remainingHashes;
+      }
+    }
+    if (!ok) {
+      return res.status(401).json({ error: 'Invalid or expired 2FA / backup code.' });
+    }
+
+    const patch = {
+      twoFactorChallengeHash: null,
+      twoFactorChallengeExpiry: null,
+      twoFactorOtpHash: null,
+      twoFactorOtpExpiry: null,
+      twoFactorOtpPurpose: null,
+      twoFactorBackupHashes: remainingHashes,
+      lastSeen: Date.now(),
+    };
+    if (publicKey) patch.publicKey = publicKey;
+    const updatedUser = await db.updateUser(user.username, patch);
+    await db.addAuditLog(
+      'USER_LOGIN_2FA',
+      user.username,
+      user.username,
+      usedBackup ? 'Logged in using 2FA backup code' : 'Logged in with email 2FA'
+    );
+
+    const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
+      buildFriendsDetailed(updatedUser),
+      db.listRooms(),
+      db.getBlockedWords(),
+    ]);
+    const { token } = await issueSessionToken(updatedUser, req);
+    res.json({
+      token,
+      user: { ...sanitize(updatedUser), friendsDetailed },
+      rooms: roomsList,
+      blockedWords,
+      usedBackup,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || '2FA verification failed.' });
+  }
+});
+
+app.post('/api/auth/login/resend-2fa', async (req, res) => {
+  try {
+    const { username, challengeToken } = req.body || {};
+    if (!username || !challengeToken) return res.status(400).json({ error: 'Missing challenge token.' });
+    const user = await db.findUserCI(String(username).trim());
+    if (!user || !user.twoFactorChallengeHash || !user.twoFactorChallengeExpiry || Date.now() > user.twoFactorChallengeExpiry) {
+      return res.status(401).json({ error: '2FA session expired. Please sign in again.' });
+    }
+    if (!store.verifyOtpHash(String(challengeToken), user.twoFactorChallengeHash)) {
+      return res.status(401).json({ error: 'Invalid 2FA session.' });
+    }
+    const otp = store.generateOtp();
+    await db.updateUser(user.username, {
+      twoFactorOtpHash: store.hashOtp(otp),
+      twoFactorOtpExpiry: Date.now() + TWO_FA_TTL_MS,
+      twoFactorOtpPurpose: 'login',
+    });
+    const mailRes = await mailer.sendTwoFactorOtp(user.email, user.name, otp, 'login');
+    res.json({ ok: true, mailSent: Boolean(mailRes?.sent), maskedEmail: maskEmail(user.email) });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Could not resend 2FA code.' });
+  }
+});
+
+app.post('/api/auth/2fa/request-enable', requireAuth, async (req, res) => {
+  if (!mailer.isRealRecipientEmail(req.user.email)) {
+    return res.status(400).json({ error: 'A verified real email address is required to enable 2FA.' });
+  }
+  const otp = store.generateOtp();
+  await db.updateUser(req.user.username, {
+    twoFactorOtpHash: store.hashOtp(otp),
+    twoFactorOtpExpiry: Date.now() + TWO_FA_TTL_MS,
+    twoFactorOtpPurpose: 'enable',
+  });
+  const mailRes = await mailer.sendTwoFactorOtp(req.user.email, req.user.name, otp, 'enable');
+  if (!mailRes?.sent) {
+    return res.status(502).json({ error: mailRes?.error || 'Could not send 2FA verification email.' });
+  }
+  res.json({ ok: true, maskedEmail: maskEmail(req.user.email) });
+});
+
+app.post('/api/auth/2fa/confirm-enable', requireAuth, async (req, res) => {
+  const cleanCode = String(req.body?.code || '').trim();
+  if (!/^\d{6}$/.test(cleanCode)) return res.status(400).json({ error: 'Enter the 6-digit code sent to your email.' });
+  const user = req.user;
+  if (
+    user.twoFactorOtpPurpose !== 'enable' ||
+    !user.twoFactorOtpHash ||
+    !user.twoFactorOtpExpiry ||
+    Date.now() > user.twoFactorOtpExpiry
+  ) {
+    return res.status(400).json({ error: 'Verification code expired. Request a new code.' });
+  }
+  if (!store.verifyOtpHash(cleanCode, user.twoFactorOtpHash)) {
+    return res.status(401).json({ error: 'Invalid verification code.' });
+  }
+  const backupCodes = generateBackupCodes(8);
+  const backupHashes = backupCodes.map((c) => store.hashOtp(normalizeRecoveryCode(c)));
+  const updated = await db.updateUser(user.username, {
+    twoFactorEnabled: true,
+    twoFactorOtpHash: null,
+    twoFactorOtpExpiry: null,
+    twoFactorOtpPurpose: null,
+    twoFactorBackupHashes: backupHashes,
+  });
+  await db.addAuditLog('2FA_ENABLED', user.username, user.username, 'Enabled email 2FA');
+  pushNotification({
+    recipient: user.username,
+    type: 'login',
+    actor: user.username,
+    actorName: user.name || user.username,
+    message: 'Two-Factor Authentication (2FA) is now turned ON for your account',
+  });
+  res.json({ ok: true, backupCodes, user: sanitize(updated) });
+});
+
+app.post('/api/auth/2fa/request-disable', requireAuth, async (req, res) => {
+  const otp = store.generateOtp();
+  await db.updateUser(req.user.username, {
+    twoFactorOtpHash: store.hashOtp(otp),
+    twoFactorOtpExpiry: Date.now() + TWO_FA_TTL_MS,
+    twoFactorOtpPurpose: 'disable',
+  });
+  const mailRes = await mailer.sendTwoFactorOtp(req.user.email, req.user.name, otp, 'disable');
+  if (!mailRes?.sent) {
+    return res.status(502).json({ error: mailRes?.error || 'Could not send email code.' });
+  }
+  res.json({ ok: true, maskedEmail: maskEmail(req.user.email) });
+});
+
+app.post('/api/auth/2fa/disable', requireAuth, async (req, res) => {
+  const { password, code } = req.body || {};
+  const user = req.user;
+  let verified = false;
+
+  if (password && store.verifyPassword(String(password), user.salt, user.passwordHash)) {
+    verified = true;
+  } else if (code) {
+    const cleanCode = String(code).trim();
+    if (
+      user.twoFactorOtpPurpose === 'disable' &&
+      user.twoFactorOtpHash &&
+      user.twoFactorOtpExpiry &&
+      Date.now() <= user.twoFactorOtpExpiry &&
+      store.verifyOtpHash(cleanCode, user.twoFactorOtpHash)
+    ) {
+      verified = true;
+    } else {
+      const check = await consumeBackupCodeIfValid(user, cleanCode);
+      if (check.matched) verified = true;
+    }
+  }
+  if (!verified) {
+    return res.status(401).json({ error: 'Enter your current password, email OTP, or backup code to disable 2FA.' });
+  }
+  const updated = await db.updateUser(user.username, {
+    twoFactorEnabled: false,
+    twoFactorOtpHash: null,
+    twoFactorOtpExpiry: null,
+    twoFactorOtpPurpose: null,
+    twoFactorBackupHashes: [],
+    twoFactorChallengeHash: null,
+    twoFactorChallengeExpiry: null,
+  });
+  await db.addAuditLog('2FA_DISABLED', user.username, user.username, 'Disabled email 2FA');
+  res.json({ ok: true, user: sanitize(updated) });
+});
+
+app.post('/api/auth/2fa/regenerate-codes', requireAuth, async (req, res) => {
+  if (!req.user.twoFactorEnabled) {
+    return res.status(400).json({ error: 'Enable 2FA first before generating backup codes.' });
+  }
+  const { password } = req.body || {};
+  if (req.user.authProvider !== 'google') {
+    if (!password || !store.verifyPassword(String(password), req.user.salt, req.user.passwordHash)) {
+      return res.status(401).json({ error: 'Enter your current password to regenerate backup codes.' });
+    }
+  }
+  const backupCodes = generateBackupCodes(8);
+  const backupHashes = backupCodes.map((c) => store.hashOtp(normalizeRecoveryCode(c)));
+  const updated = await db.updateUser(req.user.username, { twoFactorBackupHashes: backupHashes });
+  await db.addAuditLog('2FA_CODES_REGEN', req.user.username, req.user.username, 'Regenerated 2FA backup codes');
+  res.json({ ok: true, backupCodes, user: sanitize(updated) });
 });
 
 app.post('/api/auth/forgot-password', async (req, res) => {
@@ -1198,6 +1482,147 @@ app.put('/api/auth/email-prefs', requireAuth, async (req, res) => {
   };
   const updated = await db.updateUser(req.user.username, { emailPrefs: next });
   res.json({ ok: true, emailPrefs: sanitize(updated).emailPrefs });
+});
+
+app.put('/api/auth/settings', requireAuth, async (req, res) => {
+  const user = req.user;
+  const patch = {};
+  if (typeof req.body?.isPrivateAccount === 'boolean') {
+    patch.isPrivateAccount = req.body.isPrivateAccount;
+  }
+  if (req.body?.messagePrivacy === 'everyone' || req.body?.messagePrivacy === 'friends') {
+    patch.messagePrivacy = req.body.messagePrivacy;
+  }
+  if (Array.isArray(req.body?.hiddenWords)) {
+    const cleaned = [...new Set(
+      req.body.hiddenWords
+        .map((w) => String(w || '').trim().toLowerCase().slice(0, 40))
+        .filter(Boolean)
+    )].slice(0, 50);
+    patch.hiddenWords = cleaned;
+  }
+  if (req.body?.notifPrefs && typeof req.body.notifPrefs === 'object') {
+    const cur = user.notifPrefs || { friends: true, messages: true, posts: true, logins: true };
+    patch.notifPrefs = {
+      friends: req.body.notifPrefs.friends !== undefined ? Boolean(req.body.notifPrefs.friends) : cur.friends !== false,
+      messages: req.body.notifPrefs.messages !== undefined ? Boolean(req.body.notifPrefs.messages) : cur.messages !== false,
+      posts: req.body.notifPrefs.posts !== undefined ? Boolean(req.body.notifPrefs.posts) : cur.posts !== false,
+      logins: req.body.notifPrefs.logins !== undefined ? Boolean(req.body.notifPrefs.logins) : cur.logins !== false,
+    };
+  }
+  const updated = Object.keys(patch).length ? await db.updateUser(user.username, patch) : user;
+  res.json({ ok: true, user: sanitize(updated) });
+});
+
+app.post('/api/auth/close-friends/:target', requireAuth, async (req, res) => {
+  const target = String(req.params.target || '').trim();
+  if (!target || target === req.user.username) return res.status(400).json({ error: 'Invalid user.' });
+  const list = new Set(Array.isArray(req.user.closeFriends) ? req.user.closeFriends : []);
+  let added = false;
+  if (list.has(target)) {
+    list.delete(target);
+  } else {
+    if (!(req.user.friends || []).includes(target)) {
+      return res.status(400).json({ error: 'You can only add your friends to Close Friends.' });
+    }
+    list.add(target);
+    added = true;
+  }
+  const updated = await db.updateUser(req.user.username, { closeFriends: [...list] });
+  res.json({ ok: true, added, closeFriends: [...list], user: sanitize(updated) });
+});
+
+app.post('/api/auth/block/:target', requireAuth, async (req, res) => {
+  const targetName = String(req.params.target || '').trim();
+  if (!targetName || targetName === req.user.username) return res.status(400).json({ error: 'Invalid user.' });
+  const targetUser = await db.findUser(targetName);
+  if (!targetUser) return res.status(404).json({ error: 'User not found.' });
+  const blocked = new Set(Array.isArray(req.user.blockedUsers) ? req.user.blockedUsers : []);
+  let isBlocked = false;
+  if (blocked.has(targetName)) {
+    blocked.delete(targetName);
+    isBlocked = false;
+  } else {
+    blocked.add(targetName);
+    isBlocked = true;
+    // Clean up any pending requests / close friend link on block
+    const nextClose = (req.user.closeFriends || []).filter((u) => u !== targetName);
+    const nextIn = (req.user.incomingRequests || []).filter((u) => u !== targetName);
+    const nextOut = (req.user.outgoingRequests || []).filter((u) => u !== targetName);
+    await db.updateUser(req.user.username, {
+      blockedUsers: [...blocked],
+      closeFriends: nextClose,
+      incomingRequests: nextIn,
+      outgoingRequests: nextOut,
+    });
+    const updatedAfter = await db.findUser(req.user.username);
+    return res.json({ ok: true, blocked: isBlocked, blockedUsers: [...blocked], user: sanitize(updatedAfter) });
+  }
+  const updated = await db.updateUser(req.user.username, { blockedUsers: [...blocked] });
+  res.json({ ok: true, blocked: isBlocked, blockedUsers: [...blocked], user: sanitize(updated) });
+});
+
+app.get('/api/users/suggestions', requireAuth, async (req, res) => {
+  const me = req.user;
+  const exclude = new Set([
+    me.username,
+    ...(me.friends || []),
+    ...(me.blockedUsers || []),
+  ]);
+  const myFriends = new Set(me.friends || []);
+  const allUsers = await db.listUsers();
+  const suggestions = allUsers
+    .filter((u) => !u.banned && u.profileCompleted !== false && !exclude.has(u.username))
+    .map((u) => {
+      const theirFriends = Array.isArray(u.friends) ? u.friends : [];
+      const mutuals = theirFriends.filter((f) => myFriends.has(f)).length;
+      return {
+        username: u.username,
+        name: u.name || u.username,
+        avatarUrl: u.avatarUrl || null,
+        bio: u.bio || '',
+        online: isUserOnline(u.username),
+        mutuals,
+        requestedByMe: (me.outgoingRequests || []).includes(u.username),
+        requestedMe: (me.incomingRequests || []).includes(u.username),
+      };
+    })
+    .sort((a, b) => (b.mutuals - a.mutuals) || (Number(b.online) - Number(a.online)))
+    .slice(0, 12);
+  res.json({ suggestions });
+});
+
+app.get('/api/account/activity', requireAuth, async (req, res) => {
+  const me = req.user;
+  const allPosts = await db.listPosts({ includeArchived: true, limit: 500 });
+  const myPosts = allPosts.filter((p) => p.author === me.username);
+  let commentsGiven = 0;
+  let reactionsGiven = 0;
+  for (const p of allPosts) {
+    if (Array.isArray(p.comments)) {
+      commentsGiven += p.comments.filter((c) => c.author === me.username).length;
+    }
+    if (p.reactions && typeof p.reactions === 'object' && p.reactions[me.username]) {
+      reactionsGiven += 1;
+    } else if (Array.isArray(p.likes) && p.likes.includes(me.username)) {
+      reactionsGiven += 1;
+    }
+  }
+  res.json({
+    activity: {
+      totalPosts: myPosts.filter((p) => !p.archived).length,
+      highlightedPosts: myPosts.filter((p) => p.highlighted && !p.archived).length,
+      archivedPosts: myPosts.filter((p) => Boolean(p.archived)).length,
+      savedPosts: Array.isArray(me.savedPosts) ? me.savedPosts.length : 0,
+      friendsCount: (me.friends || []).length,
+      closeFriendsCount: (me.closeFriends || []).length,
+      blockedCount: (me.blockedUsers || []).length,
+      commentsGiven,
+      reactionsGiven,
+      joinedAt: me.createdAt || null,
+      twoFactorEnabled: Boolean(me.twoFactorEnabled),
+    },
+  });
 });
 
 app.get('/api/auth/me', requireAuth, async (req, res) => {
@@ -1426,8 +1851,11 @@ app.get('/api/users/:username/profile', requireAuth, async (req, res) => {
   }
   const me = req.user;
   const isSelf = me.username === target.username;
+  const isFriend = (me.friends || []).includes(target.username);
+  const isBlocked = (me.blockedUsers || []).includes(target.username);
+  const isPrivateLocked = Boolean(target.isPrivateAccount) && !isSelf && !isFriend && me.role !== 'admin';
   const [posts, allUsers] = await Promise.all([
-    db.listPosts({ author: target.username, limit: 60 }),
+    isPrivateLocked ? Promise.resolve([]) : db.listPosts({ author: target.username, limit: 60 }),
     db.listUsers(),
   ]);
   const userMap = new Map(allUsers.map((u) => [u.username, u]));
@@ -1437,7 +1865,9 @@ app.get('/api/users/:username/profile', requireAuth, async (req, res) => {
       online: isUserOnline(target.username),
       friendCount: (target.friends || []).length,
       isSelf,
-      isFriend: (me.friends || []).includes(target.username),
+      isFriend,
+      isBlocked,
+      isPrivateLocked,
       requestedByMe: (me.outgoingRequests || []).includes(target.username),
       requestedMe: (me.incomingRequests || []).includes(target.username),
     },
@@ -1616,9 +2046,20 @@ app.get('/api/posts', requireAuth, async (req, res) => {
   const filter = (req.query.filter || 'all').toLowerCase();
   const author = (req.query.author || '').trim();
   const me = req.user;
+  const blockedSet = new Set(Array.isArray(me.blockedUsers) ? me.blockedUsers : []);
+  const myFriendsSet = new Set(me.friends || []);
+  const hiddenWords = Array.isArray(me.hiddenWords) ? me.hiddenWords.map((w) => String(w).toLowerCase()).filter(Boolean) : [];
 
   let opts = { limit: 100 };
-  if (author) {
+  if (filter === 'saved') {
+    const savedIds = Array.isArray(me.savedPosts) ? me.savedPosts : [];
+    if (!savedIds.length) return res.json({ posts: [] });
+    opts.ids = savedIds;
+    opts.includeArchived = false;
+  } else if (filter === 'archived') {
+    opts.author = me.username;
+    opts.archivedOnly = true;
+  } else if (author) {
     opts.author = author;
   } else if (filter === 'mine') {
     opts.author = me.username;
@@ -1630,7 +2071,26 @@ app.get('/api/posts', requireAuth, async (req, res) => {
 
   const [posts, allUsers] = await Promise.all([db.listPosts(opts), db.listUsers()]);
   const userMap = new Map(allUsers.map((u) => [u.username, u]));
-  res.json({ posts: posts.map((p) => enrichPost(p, userMap)) });
+
+  const visible = posts.filter((p) => {
+    if (p.author === me.username) return true;
+    if (blockedSet.has(p.author)) return false;
+    const au = userMap.get(p.author);
+    if (au?.isPrivateAccount && !myFriendsSet.has(p.author) && me.role !== 'admin') return false;
+    if (filter !== 'saved' && hiddenWords.length && p.text) {
+      const low = String(p.text).toLowerCase();
+      if (hiddenWords.some((hw) => low.includes(hw))) return false;
+    }
+    return true;
+  });
+
+  const savedSet = new Set(Array.isArray(me.savedPosts) ? me.savedPosts : []);
+  res.json({
+    posts: visible.map((p) => ({
+      ...enrichPost(p, userMap),
+      savedByMe: savedSet.has(p.id),
+    })),
+  });
 });
 
 app.post('/api/posts', requireAuth, async (req, res) => {
@@ -1805,6 +2265,35 @@ app.post('/api/posts/:id/highlight', requireAuth, async (req, res) => {
   );
   broadcastToAll({ type: 'POSTS_UPDATE' });
   res.json({ post: updated });
+});
+
+app.post('/api/posts/:id/save', requireAuth, async (req, res) => {
+  const post = await db.getPostById(req.params.id);
+  if (!post) return res.status(404).json({ error: 'Post not found.' });
+  const saved = new Set(Array.isArray(req.user.savedPosts) ? req.user.savedPosts : []);
+  let savedByMe = false;
+  if (saved.has(post.id)) {
+    saved.delete(post.id);
+    savedByMe = false;
+  } else {
+    saved.add(post.id);
+    savedByMe = true;
+  }
+  const updatedUser = await db.updateUser(req.user.username, { savedPosts: [...saved] });
+  res.json({ ok: true, savedByMe, savedPosts: [...saved], user: sanitize(updatedUser) });
+});
+
+app.post('/api/posts/:id/archive', requireAuth, async (req, res) => {
+  const post = await db.getPostById(req.params.id);
+  if (!post) return res.status(404).json({ error: 'Post not found.' });
+  if (post.author !== req.user.username && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the post owner can archive this post.' });
+  }
+  const updated = await db.updatePost(post.id, { archived: !post.archived });
+  const allUsers = await db.listUsers();
+  const enriched = enrichPost(updated, new Map(allUsers.map((u) => [u.username, u])));
+  broadcastToAll({ type: 'POSTS_UPDATE', postId: post.id });
+  res.json({ ok: true, archived: Boolean(updated.archived), post: enriched });
 });
 
 app.delete('/api/posts/:id', requireAuth, async (req, res) => {
@@ -2402,6 +2891,10 @@ wss.on('connection', (ws) => {
         if (!c || !c.username || !data.target) return;
         const [me, target] = await Promise.all([db.findUser(c.username), db.findUser(data.target)]);
         if (!me || !target || me.username === target.username || target.banned) return;
+        if ((me.blockedUsers || []).includes(target.username) || (target.blockedUsers || []).includes(me.username)) {
+          sendTo(ws, { type: 'ERROR', error: 'Cannot send friend request to this user.' });
+          return;
+        }
         if ((me.friends || []).includes(target.username)) return;
 
         if ((me.incomingRequests || []).includes(target.username)) {

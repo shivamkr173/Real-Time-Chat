@@ -186,6 +186,7 @@ function extractIp(req) {
 function sanitizeUser(user, { includeEmail = true } = {}) {
   if (!user) return null;
   const defaultPrefs = { security: true, friends: true, messages: true, profile: true };
+  const defaultNotifPrefs = { friends: true, messages: true, posts: true, logins: true };
   return {
     username: user.username,
     name: user.name || user.username,
@@ -202,6 +203,15 @@ function sanitizeUser(user, { includeEmail = true } = {}) {
     avatarUrl: user.avatarUrl || null,
     publicKey: user.publicKey || null,
     emailPrefs: { ...defaultPrefs, ...(user.emailPrefs || {}) },
+    notifPrefs: { ...defaultNotifPrefs, ...(user.notifPrefs || {}) },
+    twoFactorEnabled: Boolean(user.twoFactorEnabled),
+    backupCodesRemaining: Array.isArray(user.twoFactorBackupHashes) ? user.twoFactorBackupHashes.length : 0,
+    savedPosts: Array.isArray(user.savedPosts) ? user.savedPosts : [],
+    isPrivateAccount: Boolean(user.isPrivateAccount),
+    closeFriends: Array.isArray(user.closeFriends) ? user.closeFriends : [],
+    blockedUsers: Array.isArray(user.blockedUsers) ? user.blockedUsers : [],
+    hiddenWords: Array.isArray(user.hiddenWords) ? user.hiddenWords : [],
+    messagePrivacy: user.messagePrivacy === 'friends' ? 'friends' : 'everyone',
     friends: user.friends || [],
     incomingRequests: user.incomingRequests || [],
     outgoingRequests: user.outgoingRequests || [],

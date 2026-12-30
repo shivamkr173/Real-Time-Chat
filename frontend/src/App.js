@@ -318,6 +318,16 @@ export default function App() {
     );
   }
 
+  const handleUserUpdate = (nextUser) => {
+    if (!nextUser) return;
+    setSession((prev) => {
+      if (!prev) return prev;
+      const merged = { ...prev, user: { ...prev.user, ...nextUser } };
+      saveSessionCache(merged);
+      return merged;
+    });
+  };
+
   return (
     <ErrorBoundary>
       <ChatRoom
@@ -327,6 +337,7 @@ export default function App() {
         initialBlockedWords={session.blockedWords}
         room={session.room}
         keyBundle={session.keyBundle}
+        onUserUpdate={handleUserUpdate}
         onSwitchRoom={handleRoomChange}
         onOpenAdmin={() => setView('admin')}
         onLogout={handleLogout}

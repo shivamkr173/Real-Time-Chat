@@ -415,6 +415,7 @@ export default function ChatRoom({
   initialBlockedWords,
   room,
   keyBundle,
+  onUserUpdate,
   onSwitchRoom,
   onOpenAdmin,
   onLogout,
@@ -1997,6 +1998,24 @@ export default function ChatRoom({
                   <IcoUserPlus size={13} /> Add Friend
                 </button>
               )}
+              {!viewProfileData.profile.isSelf && (
+                <button
+                  type="button"
+                  className="btn-sm danger-outline"
+                  onClick={async () => {
+                    try {
+                      const res = await apiFetch(`/api/auth/block/${encodeURIComponent(viewProfileData.profile.username)}`, { method: 'POST', token });
+                      if (res.user && onUserUpdate) onUserUpdate(res.user);
+                      setViewProfileData((prev) => (prev ? { ...prev, profile: { ...prev.profile, isBlocked: Boolean(res.blocked) } } : prev));
+                      showToast(res.blocked ? `Blocked @${viewProfileData.profile.username}` : `Unblocked @${viewProfileData.profile.username}`);
+                    } catch (err) {
+                      showToast(err.message);
+                    }
+                  }}
+                >
+                  {viewProfileData.profile.isBlocked ? 'Unblock' : 'Block'}
+                </button>
+              )}
             </div>
 
             <div className="profile-posts-sec">
@@ -2019,7 +2038,13 @@ export default function ChatRoom({
                   }}
                 />
               )}
-              {(viewProfileData.posts || []).length === 0 ? (
+              {viewProfileData.profile.isPrivateLocked ? (
+                <div className="ntf-empty" style={{ marginTop: 10 }}>
+                  <IcoLock size={22} />
+                  <p>This account is private</p>
+                  <span>Add @{viewProfileData.profile.username} as a friend to see their posts.</span>
+                </div>
+              ) : (viewProfileData.posts || []).length === 0 ? (
                 <p className="modal-empty">No posts yet.</p>
               ) : (
                 <div className="profile-mini-posts">
@@ -2030,6 +2055,7 @@ export default function ChatRoom({
                       post={p}
                       token={token}
                       currentUser={currentUser}
+                      onUserUpdate={onUserUpdate}
                       onOpenProfile={openUserProfile}
                       showToast={showToast}
                       onUpdated={(updated) => {
@@ -2374,6 +2400,7 @@ export default function ChatRoom({
               <PostsPanel
                 token={token}
                 currentUser={currentUser}
+                onUserUpdate={onUserUpdate}
                 onOpenProfile={openUserProfile}
                 showToast={showToast}
               />
@@ -2401,7 +2428,9 @@ export default function ChatRoom({
               <ProfilePage
                 token={token}
                 currentUser={currentUser}
+                onUserUpdate={onUserUpdate}
                 friends={friends}
+                onSendFriendRequest={(target) => socket.send({ type: 'FRIEND_REQUEST', target })}
                 profileName={profileName}
                 setProfileName={setProfileName}
                 profileBio={profileBio}

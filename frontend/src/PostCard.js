@@ -12,6 +12,8 @@ import {
   IcoImage,
   IcoSend,
   IcoX,
+  IcoBookmark,
+  IcoArchive,
 } from './Icons';
 
 export const REACTIONS = [
@@ -117,6 +119,7 @@ export function PostCard({
   post,
   token,
   currentUser,
+  onUserUpdate,
   onOpenProfile,
   onUpdated,
   onDeleted,
@@ -133,6 +136,7 @@ export function PostCard({
   const myReaction = reactions[currentUser.username] || null;
   const totalReactions = Object.keys(reactions).length;
   const canManage = post.author === currentUser.username || currentUser.role === 'admin';
+  const isSaved = Boolean(post.savedByMe || (Array.isArray(currentUser?.savedPosts) && currentUser.savedPosts.includes(post.id)));
 
   // Aggregate counts per reaction type
   const reactionCounts = {};
@@ -166,6 +170,33 @@ export function PostCard({
       if (onUpdated && res.post) onUpdated({ ...post, highlighted: res.post.highlighted });
     } catch (err) {
       alert(err.message);
+    }
+  };
+
+  const handleToggleSave = async () => {
+    try {
+      const res = await apiFetch(`/api/posts/${encodeURIComponent(post.id)}/save`, {
+        method: 'POST',
+        token,
+      });
+      if (res.user && onUserUpdate) onUserUpdate(res.user);
+      if (showToast) showToast(res.savedByMe ? 'Post saved' : 'Removed from saved');
+      if (onUpdated) onUpdated({ ...post, savedByMe: Boolean(res.savedByMe) });
+    } catch (err) {
+      if (showToast) showToast(err.message);
+    }
+  };
+
+  const handleToggleArchive = async () => {
+    try {
+      const res = await apiFetch(`/api/posts/${encodeURIComponent(post.id)}/archive`, {
+        method: 'POST',
+        token,
+      });
+      if (showToast) showToast(res.archived ? 'Post moved to Archive' : 'Post restored from Archive');
+      if (onUpdated) onUpdated({ ...post, ...(res.post || {}), archived: Boolean(res.archived) });
+    } catch (err) {
+      if (showToast) showToast(err.message);
     }
   };
 
@@ -327,6 +358,16 @@ export function PostCard({
           <span>Comment{comments.length ? ` (${comments.length})` : ''}</span>
         </button>
 
+        <button
+          type="button"
+          className={`post-act-btn icon-chip ${isSaved ? 'active-cmt' : ''}`}
+          onClick={handleToggleSave}
+          title={isSaved ? 'Remove bookmark' : 'Save post'}
+        >
+          <IcoBookmark size={14} filled={isSaved} />
+          <span>{isSaved ? 'Saved' : 'Save'}</span>
+        </button>
+
         {canManage && (
           <>
             <button
@@ -336,6 +377,15 @@ export function PostCard({
             >
               <IcoStar size={13} filled={Boolean(post.highlighted)} />
               <span>{post.highlighted ? 'Unhighlight' : 'Highlight'}</span>
+            </button>
+            <button
+              type="button"
+              className="post-act-btn icon-chip"
+              onClick={handleToggleArchive}
+              title={post.archived ? 'Restore from archive' : 'Archive post'}
+            >
+              <IcoArchive size={13} />
+              <span>{post.archived ? 'Restore' : 'Archive'}</span>
             </button>
             <button type="button" className="post-act-btn icon-chip del" onClick={handleDelete}>
               <IcoTrash size={13} />

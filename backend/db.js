@@ -23,6 +23,23 @@ const userSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.Mixed,
     default: () => ({ security: true, friends: true, messages: true, profile: true }),
   },
+  notifPrefs: {
+    type: mongoose.Schema.Types.Mixed,
+    default: () => ({ friends: true, messages: true, posts: true, logins: true }),
+  },
+  twoFactorEnabled: { type: Boolean, default: false },
+  twoFactorOtpHash: { type: String, default: null },
+  twoFactorOtpExpiry: { type: Number, default: null },
+  twoFactorOtpPurpose: { type: String, default: null },
+  twoFactorBackupHashes: { type: [String], default: [] },
+  twoFactorChallengeHash: { type: String, default: null },
+  twoFactorChallengeExpiry: { type: Number, default: null },
+  savedPosts: { type: [String], default: [] },
+  isPrivateAccount: { type: Boolean, default: false },
+  closeFriends: { type: [String], default: [] },
+  blockedUsers: { type: [String], default: [] },
+  hiddenWords: { type: [String], default: [] },
+  messagePrivacy: { type: String, enum: ['everyone', 'friends'], default: 'everyone' },
   passwordHash: { type: String, required: true },
   salt: { type: String, required: true },
   role: { type: String, enum: ['user', 'admin'], default: 'user' },
@@ -139,6 +156,7 @@ const postSchema = new mongoose.Schema({
   text: { type: String, default: '' },
   image: { type: String, default: null },
   highlighted: { type: Boolean, default: false, index: true },
+  archived: { type: Boolean, default: false, index: true },
   likes: { type: [String], default: [] },
   reactions: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
   comments: { type: mongoose.Schema.Types.Mixed, default: () => [] },
@@ -376,18 +394,24 @@ async function getPostById(id) {
   return (db.posts || []).find((p) => p.id === id) || null;
 }
 
-async function listPosts({ author, authors, highlightedOnly, limit = 100 } = {}) {
+async function listPosts({ author, authors, highlightedOnly, ids, archivedOnly = false, includeArchived = false, limit = 100 } = {}) {
   if (mongoConnected) {
     const query = {};
     if (author) query.author = author;
     if (Array.isArray(authors)) query.author = { $in: authors };
+    if (Array.isArray(ids)) query.id = { $in: ids };
     if (highlightedOnly) query.highlighted = true;
+    if (archivedOnly) query.archived = true;
+    else if (!includeArchived) query.archived = { $ne: true };
     return PostModel.find(query).sort({ highlighted: -1, createdAt: -1 }).limit(limit).lean();
   }
   let list = [...(store.getDb().posts || [])];
   if (author) list = list.filter((p) => p.author === author);
   if (Array.isArray(authors)) list = list.filter((p) => authors.includes(p.author));
+  if (Array.isArray(ids)) list = list.filter((p) => ids.includes(p.id));
   if (highlightedOnly) list = list.filter((p) => p.highlighted);
+  if (archivedOnly) list = list.filter((p) => Boolean(p.archived));
+  else if (!includeArchived) list = list.filter((p) => !p.archived);
   list.sort((a, b) => (Number(b.highlighted) - Number(a.highlighted)) || (b.createdAt - a.createdAt));
   return list.slice(0, limit);
 }

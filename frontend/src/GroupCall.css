@@ -811,11 +811,36 @@
   .gc-ctrl.reject,
   .gc-ctrl.end { width: 52px; height: 52px; }
   .gc-hdr-btn span { display: none; }
+  .gc-hdr-btn.add span { display: inline; }
   .gc-pip.video { width: 152px; }
   .gc-pip-preview { height: 96px; }
   .gc-pip-btn { width: 28px; height: 28px; }
   .gc-pip-btn svg { width: 13px; height: 13px; }
 }
+
+.gc-audio-add-wrap {
+  margin-top: 18px;
+  display: flex;
+  justify-content: center;
+}
+.gc-audio-add-btn {
+  height: 38px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(45, 212, 191, 0.42);
+  background: rgba(45, 212, 191, 0.14);
+  color: #5eead4;
+  font-size: 13px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+.gc-audio-add-btn:hover { background: rgba(45, 212, 191, 0.24); }
+.gc-audio-add-btn:active { transform: scale(0.96); }
+.gc-audio-add-btn svg { width: 16px; height: 16px; }
 
 /* ── Instagram / WhatsApp-style Floating Incoming Call Banner ── */
 .gc-incoming-overlay {

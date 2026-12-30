@@ -1701,9 +1701,7 @@ const ICE_EMPTY_CACHE_TTL_MS = 30 * 1000;
 
 const DEFAULT_STUN_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.relay.metered.ca:80' },
 ];
 
 function iceListHasTurn(list = []) {

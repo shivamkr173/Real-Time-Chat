@@ -11,9 +11,29 @@ import './App.css';
 
 const SESSION_CACHE_KEY = 'krcc_session_cache';
 
+function getStoredValue(key) {
+  try {
+    const fromLocal = localStorage.getItem(key);
+    if (fromLocal !== null) return fromLocal;
+    const fromSession = sessionStorage.getItem(key);
+    if (fromSession !== null) {
+      localStorage.setItem(key, fromSession);
+      return fromSession;
+    }
+  } catch {}
+  return null;
+}
+
+function setStoredValue(key, val) {
+  try {
+    localStorage.setItem(key, val);
+    sessionStorage.setItem(key, val);
+  } catch {}
+}
+
 function saveSessionCache({ user, rooms, blockedWords }) {
   try {
-    sessionStorage.setItem(
+    setStoredValue(
       SESSION_CACHE_KEY,
       JSON.stringify({ user, rooms: rooms || [], blockedWords: blockedWords || [] })
     );
@@ -21,22 +41,27 @@ function saveSessionCache({ user, rooms, blockedWords }) {
 }
 
 function clearStoredSession() {
-  sessionStorage.removeItem('krcc_token');
-  sessionStorage.removeItem('krcc_room');
-  sessionStorage.removeItem(SESSION_CACHE_KEY);
+  try {
+    localStorage.removeItem('krcc_token');
+    localStorage.removeItem('krcc_room');
+    localStorage.removeItem(SESSION_CACHE_KEY);
+    sessionStorage.removeItem('krcc_token');
+    sessionStorage.removeItem('krcc_room');
+    sessionStorage.removeItem(SESSION_CACHE_KEY);
+  } catch {}
 }
 
 function readCachedSession() {
   try {
     const params = new URLSearchParams(window.location.search);
     if (params.get('resetToken')) return null;
-    const savedToken = sessionStorage.getItem('krcc_token');
+    const savedToken = getStoredValue('krcc_token');
     if (!savedToken) return null;
-    const raw = sessionStorage.getItem(SESSION_CACHE_KEY);
+    const raw = getStoredValue(SESSION_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed?.user?.username) return null;
-    const savedRoom = sessionStorage.getItem('krcc_room') || 'general';
+    const savedRoom = getStoredValue('krcc_room') || 'general';
     const keyBundle = getCachedKeyPair(parsed.user.username);
     return {
       token: savedToken,
@@ -107,7 +132,7 @@ export default function App() {
   const [initialBoot] = useState(() => {
     const cached = readCachedSession();
     const params = new URLSearchParams(window.location.search);
-    const hasToken = !params.get('resetToken') && Boolean(sessionStorage.getItem('krcc_token'));
+    const hasToken = !params.get('resetToken') && Boolean(getStoredValue('krcc_token'));
     return { cached, booting: Boolean(hasToken && !cached) };
   });
   const [session, setSession] = useState(initialBoot.cached); // { token, user, rooms, blockedWords, room, keyBundle }
@@ -124,15 +149,15 @@ export default function App() {
     socket.send(payloads[1]);
   }, []);
 
-  // Restore tab-scoped session instantly from cache & verify silently in background
+  // Restore persistent browser login instantly from localStorage & verify silently in background
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('resetToken')) {
       setBooting(false);
       return undefined;
     }
-    const savedToken = sessionStorage.getItem('krcc_token');
-    const savedRoom = sessionStorage.getItem('krcc_room') || 'general';
+    const savedToken = getStoredValue('krcc_token');
+    const savedRoom = getStoredValue('krcc_room') || 'general';
     if (!savedToken) {
       setBooting(false);
       return undefined;
@@ -197,7 +222,7 @@ export default function App() {
   }, [connectSocketSession, initialBoot.cached]);
 
   const handleLogout = useCallback(() => {
-    const savedToken = sessionStorage.getItem('krcc_token');
+    const savedToken = getStoredValue('krcc_token');
     if (savedToken) {
       apiFetch('/api/auth/logout', { method: 'POST', token: savedToken }).catch(() => {});
     }
@@ -237,8 +262,8 @@ export default function App() {
   }, [handleLogout]);
 
   const handleLogin = (authData) => {
-    sessionStorage.setItem('krcc_token', authData.token);
-    sessionStorage.setItem('krcc_room', authData.room);
+    setStoredValue('krcc_token', authData.token);
+    setStoredValue('krcc_room', authData.room);
     saveSessionCache(authData);
     if (authData.user?.profileCompleted !== false) {
       connectSocketSession(authData.token, authData.room, authData.keyBundle?.publicKeyJwk);
@@ -248,8 +273,8 @@ export default function App() {
   };
 
   const handleProfileCompleted = (authData) => {
-    sessionStorage.setItem('krcc_token', authData.token);
-    sessionStorage.setItem('krcc_room', authData.room);
+    setStoredValue('krcc_token', authData.token);
+    setStoredValue('krcc_room', authData.room);
     saveSessionCache(authData);
     connectSocketSession(authData.token, authData.room, authData.keyBundle?.publicKeyJwk);
     setSession(authData);
@@ -257,7 +282,7 @@ export default function App() {
   };
 
   const handleRoomChange = (newRoom) => {
-    sessionStorage.setItem('krcc_room', newRoom);
+    setStoredValue('krcc_room', newRoom);
     setSession((prev) => {
       if (!prev) return prev;
       socket.setRejoinPayloads([

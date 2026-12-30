@@ -7,9 +7,7 @@ import './GroupCall.css';
 // Fast reachable STUN defaults (removed dead openrelay.metered.ca which caused 10s+ hangs & black screens)
 const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.relay.metered.ca:80' },
 ];
 
 function iceListHasTurn(list = []) {
@@ -25,7 +23,7 @@ function buildRtcConfig(iceServers, forceRelay = false) {
   const hasTurn = iceListHasTurn(list);
   const cfg = {
     iceServers: list,
-    iceCandidatePoolSize: hasTurn ? 4 : 2,
+    iceCandidatePoolSize: hasTurn ? 8 : 4,
     bundlePolicy: 'max-bundle',
     rtcpMuxPolicy: 'require',
   };
@@ -345,10 +343,12 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     return iceServersRef.current;
   }, [token]);
 
-  // Pre-fetch ICE/TURN config on mount so starting/accepting a call has zero HTTP delay
+  // Pre-fetch & refresh ICE/TURN config in background so starting/accepting a call has zero HTTP delay
   useEffect(() => {
-    if (!token) return;
+    if (!token) return undefined;
     fetchIceServers(5000);
+    const interval = setInterval(() => fetchIceServers(5000), 8 * 60 * 1000);
+    return () => clearInterval(interval);
   }, [token, fetchIceServers]);
 
   // Unlock Web Audio context on first user tap/click so incoming ringtones play cleanly on mobile
@@ -639,7 +639,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
           if (conn.iceConnectionState === 'disconnected' && pcsRef.current.get(peer) === conn) {
             triggerIceRestart(peer, conn, callId);
           }
-        }, 1800);
+        }, 1100);
       } else if (s === 'failed') {
         if (!iceRestartedRef.current.get(peer)) {
           triggerIceRestart(peer, conn, callId);
@@ -779,9 +779,6 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     getRingAudioCtx();
     requestNotificationPermissionSafe();
     try {
-      if (!hasTurnRef.current) {
-        await fetchIceServers(2000);
-      }
       const reqType = callType === 'video' ? 'video' : 'audio';
       const startToken = `call-start-${Date.now()}`;
       pendingIncomingRef.current = { __outgoingToken: startToken };
@@ -797,7 +794,11 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         isGroupAdd: false,
       });
 
-      const { stream } = await acquireMedia(reqType, 'user', false);
+      const icePromise = hasTurnRef.current ? Promise.resolve() : fetchIceServers(900);
+      const [{ stream }] = await Promise.all([
+        acquireMedia(reqType, 'user', false),
+        icePromise,
+      ]);
       // If user hung up or another call took over during permission prompt, stop tracks immediately!
       if (pendingIncomingRef.current?.__outgoingToken !== startToken) {
         stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
@@ -833,18 +834,29 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     if (!incoming || !incoming.callId || acceptingRef.current) return;
     acceptingRef.current = true;
     const expectedCallId = incoming.callId;
+    const reqType = incoming.callType === 'video' ? 'video' : 'audio';
     getRingAudioCtx();
     requestNotificationPermissionSafe();
+
+    // Immediately switch UI out of ringing banner so accept feels instant!
+    callTypeRef.current = reqType;
+    callIdRef.current = expectedCallId;
+    setMinimized(false);
+    setCallState((prev) => ({
+      ...prev,
+      status: 'active',
+      callId: expectedCallId,
+      type: reqType,
+      participants: incoming.participants || prev.participants || [],
+    }));
+
     try {
-      if (!hasTurnRef.current) {
-        await fetchIceServers(2000);
-      }
-      if (pendingIncomingRef.current?.callId !== expectedCallId) return;
-      const reqType = incoming.callType === 'video' ? 'video' : 'audio';
-      callTypeRef.current = reqType;
-      callIdRef.current = expectedCallId;
+      const icePromise = hasTurnRef.current ? Promise.resolve() : fetchIceServers(900);
       // NEVER auto-decline on Accept if mic/cam is busy on laptop — join listen-only instead!
-      const { stream, noMic } = await acquireMedia(reqType, 'user', true);
+      const [{ stream, noMic }] = await Promise.all([
+        acquireMedia(reqType, 'user', true),
+        icePromise,
+      ]);
       // If caller cancelled or call timed out while user answered permission prompt, release hardware immediately!
       if (pendingIncomingRef.current?.callId !== expectedCallId || callIdRef.current !== expectedCallId) {
         stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
@@ -860,7 +872,6 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       camOffRef.current = reqType === 'video' && !hasCam;
       facingModeRef.current = 'user';
       setFacingMode('user');
-      setMinimized(false);
 
       socket.send({ type: 'CALL_JOIN', callId: expectedCallId });
     } catch (err) {
@@ -1224,6 +1235,8 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
           notify(`Incoming ${data.callType === 'video' ? 'video' : 'voice'} call from ${data.from}`);
           return;
         }
+        // Pre-warm TURN/ICE credentials while phone is ringing so Accept connects immediately
+        if (!hasTurnRef.current) fetchIceServers(2000);
         pendingIncomingRef.current = data;
         setMinimized(false);
         setCallState({
@@ -1257,8 +1270,8 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         ensureTimerRunning();
         sendMediaState(mutedRef.current, camOffRef.current);
 
-        // Newly joined peer sends CALL_OFFER to EVERY existing participant (collision-free!)
-        for (const peer of data.existingParticipants || []) {
+        // Newly joined peer sends CALL_OFFER to ALL existing participants in parallel (fast & collision-free!)
+        await Promise.all((data.existingParticipants || []).map(async (peer) => {
           try {
             const conn = getOrCreatePC(peer, data.callId);
             const offer = await conn.createOffer({
@@ -1276,7 +1289,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
           } catch {
             notify(`Failed connecting to ${peer}`);
           }
-        }
+        }));
       }),
 
       socket.on('CALL_PARTICIPANT_JOINED', (data) => {
@@ -1415,7 +1428,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       }),
     ];
     return () => offs.forEach((o) => o());
-  }, [cleanup, closePeer, ensureTimerRunning, flushIceFor, getOrCreatePC, notify, sendMediaState]);
+  }, [cleanup, closePeer, ensureTimerRunning, fetchIceServers, flushIceFor, getOrCreatePC, notify, sendMediaState]);
 
   return {
     callState,
@@ -2094,6 +2107,16 @@ export function GroupCallOverlay({
                       ))}
                     </>
                   )}
+                </div>
+                <div className="gc-audio-add-wrap">
+                  <button
+                    type="button"
+                    className="gc-audio-add-btn"
+                    onClick={() => setShowAddModal(true)}
+                  >
+                    <AddPersonIcon />
+                    <span>Add Friend to Call</span>
+                  </button>
                 </div>
               </div>
             )}

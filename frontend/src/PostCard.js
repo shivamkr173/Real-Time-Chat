@@ -148,6 +148,15 @@ export function PostCard({
 
   const handleReact = async (type) => {
     setShowReactBar(false);
+    const prevPost = post;
+    const prevReactions = { ...reactions };
+    const nextReactions = { ...prevReactions };
+    if (nextReactions[currentUser.username] === type) delete nextReactions[currentUser.username];
+    else nextReactions[currentUser.username] = type;
+    const nextLikes = Object.keys(nextReactions);
+    if (onUpdated) {
+      onUpdated({ ...post, reactions: nextReactions, likes: nextLikes });
+    }
     try {
       const res = await apiFetch(`/api/posts/${encodeURIComponent(post.id)}/react`, {
         method: 'POST',
@@ -156,46 +165,59 @@ export function PostCard({
       });
       if (onUpdated && res.post) onUpdated(res.post);
     } catch (err) {
+      if (onUpdated) onUpdated(prevPost);
       if (showToast) showToast(err.message);
     }
   };
 
   const handleHighlight = async () => {
+    const prevHighlighted = Boolean(post.highlighted);
+    const nextHighlighted = !prevHighlighted;
+    if (onUpdated) onUpdated({ ...post, highlighted: nextHighlighted });
+    if (showToast) showToast(nextHighlighted ? 'Added to highlights' : 'Removed from highlights');
     try {
       const res = await apiFetch(`/api/posts/${encodeURIComponent(post.id)}/highlight`, {
         method: 'POST',
         token,
       });
-      if (showToast) showToast(res.post.highlighted ? 'Added to highlights' : 'Removed from highlights');
       if (onUpdated && res.post) onUpdated({ ...post, highlighted: res.post.highlighted });
     } catch (err) {
-      alert(err.message);
+      if (onUpdated) onUpdated({ ...post, highlighted: prevHighlighted });
+      if (showToast) showToast(err.message);
     }
   };
 
   const handleToggleSave = async () => {
+    const prevSaved = Boolean(post.savedByMe);
+    const nextSaved = !prevSaved;
+    if (onUpdated) onUpdated({ ...post, savedByMe: nextSaved });
+    if (showToast) showToast(nextSaved ? 'Post saved' : 'Removed from saved');
     try {
       const res = await apiFetch(`/api/posts/${encodeURIComponent(post.id)}/save`, {
         method: 'POST',
         token,
       });
       if (res.user && onUserUpdate) onUserUpdate(res.user);
-      if (showToast) showToast(res.savedByMe ? 'Post saved' : 'Removed from saved');
       if (onUpdated) onUpdated({ ...post, savedByMe: Boolean(res.savedByMe) });
     } catch (err) {
+      if (onUpdated) onUpdated({ ...post, savedByMe: prevSaved });
       if (showToast) showToast(err.message);
     }
   };
 
   const handleToggleArchive = async () => {
+    const prevArchived = Boolean(post.archived);
+    const nextArchived = !prevArchived;
+    if (onUpdated) onUpdated({ ...post, archived: nextArchived });
+    if (showToast) showToast(nextArchived ? 'Post moved to Archive' : 'Post restored from Archive');
     try {
       const res = await apiFetch(`/api/posts/${encodeURIComponent(post.id)}/archive`, {
         method: 'POST',
         token,
       });
-      if (showToast) showToast(res.archived ? 'Post moved to Archive' : 'Post restored from Archive');
       if (onUpdated) onUpdated({ ...post, ...(res.post || {}), archived: Boolean(res.archived) });
     } catch (err) {
+      if (onUpdated) onUpdated({ ...post, archived: prevArchived });
       if (showToast) showToast(err.message);
     }
   };

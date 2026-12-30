@@ -1756,37 +1756,98 @@ export default function ChatRoom({
     }
   };
 
+  const sendFriendRequest = useCallback((targetUser) => {
+    if (!targetUser) return;
+    setOutgoingReqs((prev) => (prev.includes(targetUser) ? prev : [...prev, targetUser]));
+    setViewProfileData((prev) => (
+      prev && prev.profile?.username === targetUser
+        ? { ...prev, profile: { ...prev.profile, requestedByMe: true } }
+        : prev
+    ));
+    socket.send({ type: 'FRIEND_REQUEST', target: targetUser });
+    showToast(`Friend request sent to @${targetUser}`);
+  }, [showToast]);
+
+  const acceptFriendRequest = useCallback((targetUser) => {
+    if (!targetUser) return;
+    setIncomingReqs((prev) => prev.filter((u) => u !== targetUser));
+    setFriends((prev) => (
+      prev.some((f) => f.username === targetUser)
+        ? prev
+        : [...prev, { username: targetUser, name: targetUser, online: false }]
+    ));
+    setViewProfileData((prev) => (
+      prev && prev.profile?.username === targetUser
+        ? {
+            ...prev,
+            profile: {
+              ...prev.profile,
+              requestedMe: false,
+              isFriend: true,
+              friendCount: (prev.profile.friendCount || 0) + 1,
+            },
+          }
+        : prev
+    ));
+    socket.send({ type: 'FRIEND_ACCEPT', target: targetUser });
+    showToast(`You and @${targetUser} are now friends`);
+  }, [showToast]);
+
+  const rejectFriendRequest = useCallback((targetUser) => {
+    if (!targetUser) return;
+    setIncomingReqs((prev) => prev.filter((u) => u !== targetUser));
+    setViewProfileData((prev) => (
+      prev && prev.profile?.username === targetUser
+        ? { ...prev, profile: { ...prev.profile, requestedMe: false } }
+        : prev
+    ));
+    socket.send({ type: 'FRIEND_REJECT', target: targetUser });
+    showToast(`Ignored request from @${targetUser}`);
+  }, [showToast]);
+
   const handleApproveRoomReq = async (roomName, targetUser) => {
+    const prevRooms = roomsList;
+    setRoomsList((prev) => prev.map((r) => (
+      r.name === roomName
+        ? { ...r, pendingMembers: (r.pendingMembers || []).filter((pm) => pm.username !== targetUser) }
+        : r
+    )));
+    showToast(`Approved @${targetUser} for #${roomName}`);
     try {
       const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomName)}/requests/${encodeURIComponent(targetUser)}/approve`, {
         method: 'POST',
         token,
       });
       setRoomsList(res.rooms || []);
-      showToast(`Approved @${targetUser} for #${roomName}`);
     } catch (err) {
+      setRoomsList(prevRooms);
       showToast(err.message);
     }
   };
 
   const handleRejectRoomReq = async (roomName, targetUser) => {
+    const prevRooms = roomsList;
+    setRoomsList((prev) => prev.map((r) => (
+      r.name === roomName
+        ? { ...r, pendingMembers: (r.pendingMembers || []).filter((pm) => pm.username !== targetUser) }
+        : r
+    )));
+    showToast(`Rejected @${targetUser}`);
     try {
       const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomName)}/requests/${encodeURIComponent(targetUser)}/reject`, {
         method: 'POST',
         token,
       });
       setRoomsList(res.rooms || []);
-      showToast(`Rejected @${targetUser}`);
     } catch (err) {
+      setRoomsList(prevRooms);
       showToast(err.message);
     }
   };
 
   const handleUnfriend = async (targetUser) => {
-    await apiFetch(`/api/friends/${encodeURIComponent(targetUser)}/unfriend`, {
-      method: 'POST',
-      token,
-    });
+    const prevFriends = friends;
+    const prevProfile = viewProfileData;
     setFriends((prev) => prev.filter((f) => f.username !== targetUser));
     setViewProfileData((prev) => (
       prev && prev.profile?.username === targetUser
@@ -1794,6 +1855,16 @@ export default function ChatRoom({
         : prev
     ));
     showToast(`Unfriended @${targetUser}`);
+    try {
+      await apiFetch(`/api/friends/${encodeURIComponent(targetUser)}/unfriend`, {
+        method: 'POST',
+        token,
+      });
+    } catch (err) {
+      setFriends(prevFriends);
+      setViewProfileData(prevProfile);
+      throw err;
+    }
   };
 
   const openUserProfile = async (targetUsername) => {
@@ -2157,8 +2228,8 @@ export default function ChatRoom({
         onMarkRead={markNotifRead}
         onMarkAllRead={markAllNotifsRead}
         onClearAll={clearAllNotifs}
-        onAcceptFriend={(target) => socket.send({ type: 'FRIEND_ACCEPT', target })}
-        onDeclineFriend={(target) => socket.send({ type: 'FRIEND_REJECT', target })}
+        onAcceptFriend={acceptFriendRequest}
+        onDeclineFriend={rejectFriendRequest}
         onOpenProfile={openUserProfile}
         onOpenFeed={() => goToTab('home')}
       />
@@ -2282,13 +2353,13 @@ export default function ChatRoom({
                   </button>
                 </>
               ) : viewProfileData.profile.requestedMe ? (
-                <button className="btn-sm green icon-chip" onClick={() => { socket.send({ type: 'FRIEND_ACCEPT', target: viewProfileData.profile.username }); setViewProfileData(null); }}>
+                <button className="btn-sm green icon-chip" onClick={() => acceptFriendRequest(viewProfileData.profile.username)}>
                   <IcoCheck size={13} /> Accept Request
                 </button>
               ) : viewProfileData.profile.requestedByMe ? (
                 <span className="badge-pending">Friend Request Pending</span>
               ) : (
-                <button className="btn-sm cyan icon-chip" onClick={() => { socket.send({ type: 'FRIEND_REQUEST', target: viewProfileData.profile.username }); showToast(`Request sent to ${viewProfileData.profile.username}`); }}>
+                <button className="btn-sm cyan icon-chip" onClick={() => sendFriendRequest(viewProfileData.profile.username)}>
                   <IcoUserPlus size={13} /> Add Friend
                 </button>
               )}
@@ -2297,12 +2368,17 @@ export default function ChatRoom({
                   type="button"
                   className="btn-sm danger-outline"
                   onClick={async () => {
+                    const targetU = viewProfileData.profile.username;
+                    const prevBlocked = Boolean(viewProfileData.profile.isBlocked);
+                    const nextBlocked = !prevBlocked;
+                    setViewProfileData((prev) => (prev ? { ...prev, profile: { ...prev.profile, isBlocked: nextBlocked } } : prev));
+                    showToast(nextBlocked ? `Blocked @${targetU}` : `Unblocked @${targetU}`);
                     try {
-                      const res = await apiFetch(`/api/auth/block/${encodeURIComponent(viewProfileData.profile.username)}`, { method: 'POST', token });
+                      const res = await apiFetch(`/api/auth/block/${encodeURIComponent(targetU)}`, { method: 'POST', token });
                       if (res.user && onUserUpdate) onUserUpdate(res.user);
                       setViewProfileData((prev) => (prev ? { ...prev, profile: { ...prev.profile, isBlocked: Boolean(res.blocked) } } : prev));
-                      showToast(res.blocked ? `Blocked @${viewProfileData.profile.username}` : `Unblocked @${viewProfileData.profile.username}`);
                     } catch (err) {
+                      setViewProfileData((prev) => (prev ? { ...prev, profile: { ...prev.profile, isBlocked: prevBlocked } } : prev));
                       showToast(err.message);
                     }
                   }}
@@ -2718,14 +2794,8 @@ export default function ChatRoom({
               <SearchPage
                 token={token}
                 onOpenProfile={openUserProfile}
-                onSendRequest={(target) => {
-                  socket.send({ type: 'FRIEND_REQUEST', target });
-                  showToast(`Friend request sent to @${target}`);
-                }}
-                onAcceptRequest={(target) => {
-                  socket.send({ type: 'FRIEND_ACCEPT', target });
-                  showToast(`You are now friends with @${target}`);
-                }}
+                onSendRequest={sendFriendRequest}
+                onAcceptRequest={acceptFriendRequest}
                 showToast={showToast}
               />
             )}
@@ -2737,7 +2807,7 @@ export default function ChatRoom({
                 currentUser={currentUser}
                 onUserUpdate={onUserUpdate}
                 friends={friends}
-                onSendFriendRequest={(target) => socket.send({ type: 'FRIEND_REQUEST', target })}
+                onSendFriendRequest={sendFriendRequest}
                 profileName={profileName}
                 setProfileName={setProfileName}
                 profileBio={profileBio}
@@ -3087,7 +3157,7 @@ export default function ChatRoom({
                           {u !== username && !isFriend && !isPending && (
                             <button
                               className="quick-add-btn"
-                              onClick={() => socket.send({ type: 'FRIEND_REQUEST', target: u })}
+                              onClick={() => sendFriendRequest(u)}
                               title={`Add ${u} as friend`}
                             >
                               +

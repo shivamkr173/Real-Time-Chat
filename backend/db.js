@@ -405,6 +405,16 @@ async function listUsers() {
   return Object.values(store.getDb().users);
 }
 
+async function findUsersByUsernames(usernames = [], projection = 'username name avatarUrl publicKey statusText bio') {
+  const unique = [...new Set((usernames || []).filter(Boolean))];
+  if (!unique.length) return [];
+  if (mongoConnected) {
+    return UserModel.find({ username: { $in: unique } }).select(projection).lean();
+  }
+  const usersMap = store.getDb().users || {};
+  return unique.map((u) => usersMap[u]).filter(Boolean);
+}
+
 async function deleteUser(username) {
   if (mongoConnected) {
     await UserModel.deleteOne({ username });
@@ -1307,6 +1317,7 @@ module.exports = {
   updateUser,
   renameUser,
   listUsers,
+  findUsersByUsernames,
   deleteUser,
   createPost,
   getPostById,

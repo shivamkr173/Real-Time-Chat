@@ -139,9 +139,11 @@ async function notifyFriendsKeyUpdated(username, publicKey) {
 }
 
 async function buildFriendsDetailed(user) {
-  const allUsers = await db.listUsers();
-  const userMap = new Map(allUsers.map((u) => [u.username, u]));
-  return (user.friends || []).map((fname) => {
+  const friendNames = user?.friends || [];
+  if (!friendNames.length) return [];
+  const friendUsers = await db.findUsersByUsernames(friendNames);
+  const userMap = new Map(friendUsers.map((u) => [u.username, u]));
+  return friendNames.map((fname) => {
     const f = userMap.get(fname);
     return {
       username: fname,
@@ -155,8 +157,8 @@ async function buildFriendsDetailed(user) {
   });
 }
 
-async function syncUserFriendState(username) {
-  const user = await db.findUser(username);
+async function syncUserFriendState(username, knownUser = null) {
+  const user = knownUser || (await db.findUser(username));
   if (!user) return;
   const friendsDetailed = await buildFriendsDetailed(user);
   sendToUsername(username, {
@@ -2069,18 +2071,24 @@ app.post('/api/friends/:target/unfriend', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'Invalid friend.' });
   }
   const target = await db.findUser(targetName);
-  await db.updateUser(me.username, {
-    friends: (me.friends || []).filter((u) => u !== targetName),
-    closeFriends: (me.closeFriends || []).filter((u) => u !== targetName),
-  });
+  const nextMeFriends = (me.friends || []).filter((u) => u !== targetName);
+  const nextMeClose = (me.closeFriends || []).filter((u) => u !== targetName);
+  const ops = [
+    db.updateUser(me.username, { friends: nextMeFriends, closeFriends: nextMeClose }),
+  ];
   if (target) {
-    await db.updateUser(target.username, {
-      friends: (target.friends || []).filter((u) => u !== me.username),
-      closeFriends: (target.closeFriends || []).filter((u) => u !== me.username),
-    });
-    await syncUserFriendState(target.username);
+    ops.push(
+      db.updateUser(target.username, {
+        friends: (target.friends || []).filter((u) => u !== me.username),
+        closeFriends: (target.closeFriends || []).filter((u) => u !== me.username),
+      })
+    );
   }
-  await syncUserFriendState(me.username);
+  const [updatedMe, updatedTarget] = await Promise.all(ops);
+  Promise.all([
+    syncUserFriendState(me.username, updatedMe || { ...me, friends: nextMeFriends, closeFriends: nextMeClose }),
+    target ? syncUserFriendState(target.username, updatedTarget || { ...target, friends: (target.friends || []).filter((u) => u !== me.username) }) : Promise.resolve(),
+  ]).catch(() => {});
   res.json({ ok: true, removed: targetName });
 });
 
@@ -3481,18 +3489,22 @@ wss.on('connection', (ws) => {
         if ((me.friends || []).includes(target.username)) return;
 
         if ((me.incomingRequests || []).includes(target.username)) {
-          await Promise.all([
-            db.updateUser(me.username, {
-              incomingRequests: (me.incomingRequests || []).filter((u) => u !== target.username),
-              friends: [...new Set([...(me.friends || []), target.username])],
-            }),
-            db.updateUser(target.username, {
-              outgoingRequests: (target.outgoingRequests || []).filter((u) => u !== me.username),
-              friends: [...new Set([...(target.friends || []), me.username])],
-            }),
+          const mePatch = {
+            incomingRequests: (me.incomingRequests || []).filter((u) => u !== target.username),
+            friends: [...new Set([...(me.friends || []), target.username])],
+          };
+          const targetPatch = {
+            outgoingRequests: (target.outgoingRequests || []).filter((u) => u !== me.username),
+            friends: [...new Set([...(target.friends || []), me.username])],
+          };
+          const [updatedMe, updatedTarget] = await Promise.all([
+            db.updateUser(me.username, mePatch),
+            db.updateUser(target.username, targetPatch),
           ]);
-          await syncUserFriendState(me.username);
-          await syncUserFriendState(target.username);
+          await Promise.all([
+            syncUserFriendState(me.username, updatedMe || { ...me, ...mePatch }),
+            syncUserFriendState(target.username, updatedTarget || { ...target, ...targetPatch }),
+          ]);
           sendToUsername(target.username, { type: 'FRIEND_NOTIFICATION', from: me.username, action: 'accepted' });
           pushNotification({
             recipient: target.username,
@@ -3507,18 +3519,22 @@ wss.on('connection', (ws) => {
           return;
         }
 
-        await Promise.all([
-          db.updateUser(me.username, {
-            outgoingRequests: [...new Set([...(me.outgoingRequests || []), target.username])],
-          }),
-          db.updateUser(target.username, {
-            incomingRequests: [...new Set([...(target.incomingRequests || []), me.username])],
-          }),
+        const meReqPatch = {
+          outgoingRequests: [...new Set([...(me.outgoingRequests || []), target.username])],
+        };
+        const targetReqPatch = {
+          incomingRequests: [...new Set([...(target.incomingRequests || []), me.username])],
+        };
+        const [updatedMe, updatedTarget] = await Promise.all([
+          db.updateUser(me.username, meReqPatch),
+          db.updateUser(target.username, targetReqPatch),
         ]);
-        await db.addAuditLog('FRIEND_REQUEST', me.username, target.username, 'Sent friend request');
-        await syncUserFriendState(me.username);
-        await syncUserFriendState(target.username);
+        await Promise.all([
+          syncUserFriendState(me.username, updatedMe || { ...me, ...meReqPatch }),
+          syncUserFriendState(target.username, updatedTarget || { ...target, ...targetReqPatch }),
+        ]);
         sendToUsername(target.username, { type: 'FRIEND_NOTIFICATION', from: me.username, action: 'request' });
+        db.addAuditLog('FRIEND_REQUEST', me.username, target.username, 'Sent friend request').catch(() => {});
         pushNotification({
           recipient: target.username,
           type: 'friend_request',
@@ -3539,20 +3555,24 @@ wss.on('connection', (ws) => {
         const [me, target] = await Promise.all([db.findUser(c.username), db.findUser(data.target)]);
         if (!me || !target) return;
 
-        await Promise.all([
-          db.updateUser(me.username, {
-            incomingRequests: (me.incomingRequests || []).filter((u) => u !== target.username),
-            friends: [...new Set([...(me.friends || []), target.username])],
-          }),
-          db.updateUser(target.username, {
-            outgoingRequests: (target.outgoingRequests || []).filter((u) => u !== me.username),
-            friends: [...new Set([...(target.friends || []), me.username])],
-          }),
+        const mePatch = {
+          incomingRequests: (me.incomingRequests || []).filter((u) => u !== target.username),
+          friends: [...new Set([...(me.friends || []), target.username])],
+        };
+        const targetPatch = {
+          outgoingRequests: (target.outgoingRequests || []).filter((u) => u !== me.username),
+          friends: [...new Set([...(target.friends || []), me.username])],
+        };
+        const [updatedMe, updatedTarget] = await Promise.all([
+          db.updateUser(me.username, mePatch),
+          db.updateUser(target.username, targetPatch),
         ]);
-        await db.addAuditLog('FRIEND_ACCEPT', me.username, target.username, 'Accepted friend request');
-        await syncUserFriendState(me.username);
-        await syncUserFriendState(target.username);
+        await Promise.all([
+          syncUserFriendState(me.username, updatedMe || { ...me, ...mePatch }),
+          syncUserFriendState(target.username, updatedTarget || { ...target, ...targetPatch }),
+        ]);
         sendToUsername(target.username, { type: 'FRIEND_NOTIFICATION', from: me.username, action: 'accepted' });
+        db.addAuditLog('FRIEND_ACCEPT', me.username, target.username, 'Accepted friend request').catch(() => {});
         pushNotification({
           recipient: target.username,
           type: 'friend_accept',
@@ -3572,16 +3592,20 @@ wss.on('connection', (ws) => {
         if (!c || !c.username || !data.target) return;
         const [me, target] = await Promise.all([db.findUser(c.username), db.findUser(data.target)]);
         if (!me || !target) return;
-        await Promise.all([
-          db.updateUser(me.username, {
-            incomingRequests: (me.incomingRequests || []).filter((u) => u !== target.username),
-          }),
-          db.updateUser(target.username, {
-            outgoingRequests: (target.outgoingRequests || []).filter((u) => u !== me.username),
-          }),
+        const mePatch = {
+          incomingRequests: (me.incomingRequests || []).filter((u) => u !== target.username),
+        };
+        const targetPatch = {
+          outgoingRequests: (target.outgoingRequests || []).filter((u) => u !== me.username),
+        };
+        const [updatedMe, updatedTarget] = await Promise.all([
+          db.updateUser(me.username, mePatch),
+          db.updateUser(target.username, targetPatch),
         ]);
-        await syncUserFriendState(me.username);
-        await syncUserFriendState(target.username);
+        await Promise.all([
+          syncUserFriendState(me.username, updatedMe || { ...me, ...mePatch }),
+          syncUserFriendState(target.username, updatedTarget || { ...target, ...targetPatch }),
+        ]);
         break;
       }
 
@@ -3590,12 +3614,16 @@ wss.on('connection', (ws) => {
         if (!c || !c.username || !data.target) return;
         const [me, target] = await Promise.all([db.findUser(c.username), db.findUser(data.target)]);
         if (!me || !target) return;
-        await Promise.all([
-          db.updateUser(me.username, { friends: (me.friends || []).filter((u) => u !== target.username) }),
-          db.updateUser(target.username, { friends: (target.friends || []).filter((u) => u !== me.username) }),
+        const mePatch = { friends: (me.friends || []).filter((u) => u !== target.username) };
+        const targetPatch = { friends: (target.friends || []).filter((u) => u !== me.username) };
+        const [updatedMe, updatedTarget] = await Promise.all([
+          db.updateUser(me.username, mePatch),
+          db.updateUser(target.username, targetPatch),
         ]);
-        await syncUserFriendState(me.username);
-        await syncUserFriendState(target.username);
+        await Promise.all([
+          syncUserFriendState(me.username, updatedMe || { ...me, ...mePatch }),
+          syncUserFriendState(target.username, updatedTarget || { ...target, ...targetPatch }),
+        ]);
         break;
       }
 

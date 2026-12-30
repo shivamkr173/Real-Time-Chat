@@ -169,7 +169,10 @@ export default function SearchPage({
                       <button
                         type="button"
                         className="btn-sm green icon-chip"
-                        onClick={() => onAcceptRequest(u.username)}
+                        onClick={() => {
+                          setResults((prev) => prev.map((x) => (x.username === u.username ? { ...x, requestedMe: false, isFriend: true } : x)));
+                          onAcceptRequest(u.username);
+                        }}
                       >
                         <IcoCheck size={12} /> Accept
                       </button>
@@ -180,8 +183,9 @@ export default function SearchPage({
                         type="button"
                         className="btn-sm cyan icon-chip"
                         onClick={() => {
-                          saveHistory({ targetUsername: u.username, query: u.username });
+                          setResults((prev) => prev.map((x) => (x.username === u.username ? { ...x, requestedByMe: true } : x)));
                           onSendRequest(u.username);
+                          saveHistory({ targetUsername: u.username, query: u.username });
                         }}
                       >
                         <IcoUserPlus size={12} /> Add

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import socket from './socket';
 import { apiFetch } from './api';
 import { ensureKeyPair } from './crypto';
+import { IcoLock } from './Icons';
 import './Login.css';
 
 const PRESET_ROOMS = ['general', 'dev-talk', 'design', 'gaming', 'random'];
@@ -731,8 +732,8 @@ export default function Login({ onLogin }) {
           )}
         </div>
 
-        <p className="login-note">
-          🔒 Verified Gmail Login · <strong>E2EE Private Chats</strong> · Friends-Only Calls
+        <p className="login-note icon-chip" style={{ justifyContent: 'center' }}>
+          <IcoLock size={12} /> Verified Gmail Login · <strong>E2EE Private Chats</strong> · Friends-Only Calls
         </p>
       </div>
     </div>

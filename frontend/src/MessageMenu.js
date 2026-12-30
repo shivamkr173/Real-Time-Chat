@@ -1,4 +1,15 @@
 import React, { useState, useEffect, useRef } from 'react';
+import {
+  IcoInfo,
+  IcoForward,
+  IcoLock,
+  IcoPin,
+  IcoStar,
+  IcoTrash,
+  IcoX,
+  IcoHash,
+  IcoFile,
+} from './Icons';
 import './MessageMenu.css';
 
 function fmtDateTime(ts) {
@@ -97,7 +108,7 @@ export function MessageContextMenu({
   const isStarred = (msg.starredBy || []).includes(myUsername);
   const isPinned = Boolean(msg.pinned);
   const isDeleted = Boolean(msg.deletedForAll);
-  const canEdit = isOwn && !isDeleted && !msg.file && Boolean(msg.text) && !msg.text.startsWith('🔒 [');
+  const canEdit = isOwn && !isDeleted && !msg.file && Boolean(msg.text) && !msg.text.startsWith('[') && !msg.text.startsWith('🔒 [');
   const canCopy = !isDeleted && Boolean(msg.text);
 
   // Clamp position inside viewport
@@ -175,13 +186,13 @@ export function MessageInfoModal({ msg, myUsername, onClose }) {
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" style={{ maxWidth: 380 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-hdr">
-          <h3>ℹ️ Message Info</h3>
-          <button className="modal-close" onClick={onClose}>✕</button>
+          <h3 className="icon-chip"><IcoInfo size={16} /> Message Info</h3>
+          <button className="modal-close" onClick={onClose}><IcoX size={15} /></button>
         </div>
         <div className="mm-info-preview">
           {msg.deletedForAll
-            ? <em>🚫 This message was deleted</em>
-            : (msg.text || (msg.fileName ? `📎 ${msg.fileName}` : 'Voice / media message'))}
+            ? <em className="icon-chip"><IcoX size={13} /> This message was deleted</em>
+            : (msg.text || (msg.fileName ? <span className="icon-chip"><IcoFile size={13} /> {msg.fileName}</span> : 'Voice / media message'))}
         </div>
         <div className="mm-info-rows">
           <div className="mm-info-row"><span>Sender</span><strong>@{msg.sender}</strong></div>
@@ -189,7 +200,7 @@ export function MessageInfoModal({ msg, myUsername, onClose }) {
           <div className="mm-info-row">
             <span>Status</span>
             <strong>
-              {readBy.length > 0 ? `✓✓ Read by ${readBy.join(', ')}` : (isOwn ? '✓ Delivered' : 'Received')}
+              {readBy.length > 0 ? `Read by ${readBy.join(', ')}` : (isOwn ? 'Delivered' : 'Received')}
             </strong>
           </div>
           {msg.edited && (
@@ -197,16 +208,16 @@ export function MessageInfoModal({ msg, myUsername, onClose }) {
           )}
           <div className="mm-info-row">
             <span>Encryption</span>
-            <strong>{msg.encrypted ? '🔒 End-to-End Encrypted' : 'Standard Room'}</strong>
+            <strong className="icon-chip">{msg.encrypted ? <><IcoLock size={12} /> End-to-End Encrypted</> : 'Standard Room'}</strong>
           </div>
           {msg.forwarded && (
-            <div className="mm-info-row"><span>Tag</span><strong>↪ Forwarded</strong></div>
+            <div className="mm-info-row"><span>Tag</span><strong className="icon-chip"><IcoForward size={12} /> Forwarded</strong></div>
           )}
           {msg.pinned && (
-            <div className="mm-info-row"><span>Pinned</span><strong>📌 By @{msg.pinnedBy}</strong></div>
+            <div className="mm-info-row"><span>Pinned</span><strong className="icon-chip"><IcoPin size={12} /> By @{msg.pinnedBy}</strong></div>
           )}
           {isStarred && (
-            <div className="mm-info-row"><span>Starred</span><strong>⭐ Yes</strong></div>
+            <div className="mm-info-row"><span>Starred</span><strong className="icon-chip"><IcoStar size={12} filled /> Yes</strong></div>
           )}
         </div>
       </div>
@@ -244,8 +255,8 @@ export function ForwardModal({ messages = [], friends = [], rooms = [], onForwar
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card modal-wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-hdr">
-          <h3>↪ Forward {messages.length > 1 ? `${messages.length} messages` : 'message'}</h3>
-          <button className="modal-close" onClick={onClose}>✕</button>
+          <h3 className="icon-chip"><IcoForward size={16} /> Forward {messages.length > 1 ? `${messages.length} messages` : 'message'}</h3>
+          <button className="modal-close" onClick={onClose}><IcoX size={15} /></button>
         </div>
         <input
           className="modal-input"
@@ -260,7 +271,7 @@ export function ForwardModal({ messages = [], friends = [], rooms = [], onForwar
             <div key={`f-${f.username}`} className="modal-user-row">
               <div className="modal-user-info">
                 <span className="modal-uname">{f.name || f.username} <span className="muted-txt">@{f.username}</span></span>
-                <span className={`modal-status ${f.online ? 'on' : ''}`}>{f.online ? '● Online' : '○ Offline'} · 🔒 E2EE</span>
+                <span className={`modal-status icon-chip ${f.online ? 'on' : ''}`}>{f.online ? 'Online' : 'Offline'} · <IcoLock size={10} /> E2EE</span>
               </div>
               <button className="btn-sm green" disabled={sending} onClick={() => pick({ type: 'dm', peer: f.username })}>
                 Send
@@ -271,7 +282,7 @@ export function ForwardModal({ messages = [], friends = [], rooms = [], onForwar
           {filteredRooms.map((r) => (
             <div key={`r-${r.name}`} className="modal-user-row">
               <div className="modal-user-info">
-                <span className="modal-uname">{r.isPrivate ? '🔒' : '#'} {r.name}</span>
+                <span className="modal-uname icon-chip">{r.isPrivate ? <IcoLock size={12} /> : <IcoHash size={12} />} {r.name}</span>
                 <span className="modal-status">{r.isPrivate ? 'Private Room' : 'Public Room'}</span>
               </div>
               <button className="btn-sm cyan" disabled={sending} onClick={() => pick({ type: 'room', name: r.name, isPrivate: r.isPrivate })}>
@@ -299,8 +310,8 @@ export function DeleteMessageModal({ messages = [], myUsername, isAdmin = false,
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" style={{ maxWidth: 360 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-hdr">
-          <h3>🗑️ Delete {messages.length > 1 ? `${messages.length} messages` : 'message'}?</h3>
-          <button className="modal-close" onClick={onClose}>✕</button>
+          <h3 className="icon-chip"><IcoTrash size={16} /> Delete {messages.length > 1 ? `${messages.length} messages` : 'message'}?</h3>
+          <button className="modal-close" onClick={onClose}><IcoX size={15} /></button>
         </div>
         <p style={{ fontSize: 13, color: '#94a3b8', margin: '0 0 14px' }}>
           Choose how you want to delete:

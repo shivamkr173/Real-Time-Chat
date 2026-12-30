@@ -121,3 +121,14 @@ select:focus-visible {
 *::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.24);
 }
+
+.icon-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  vertical-align: middle;
+}
+.icon-chip svg {
+  flex-shrink: 0;
+}
+

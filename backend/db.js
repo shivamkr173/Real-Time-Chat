@@ -139,6 +139,8 @@ const postSchema = new mongoose.Schema({
   image: { type: String, default: null },
   highlighted: { type: Boolean, default: false, index: true },
   likes: { type: [String], default: [] },
+  reactions: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+  comments: { type: mongoose.Schema.Types.Mixed, default: () => [] },
   createdAt: { type: Number, default: () => Date.now(), index: true },
 });
 
@@ -490,6 +492,85 @@ async function pushDmMessage(msg) {
     db.dmHistory[dmKey] = db.dmHistory[dmKey].slice(-5000);
   }
   store.saveDb();
+}
+
+// Returns DM conversation threads for a user, sorted newest message first
+async function listDmThreadsForUser(username) {
+  if (mongoConnected) {
+    const docs = await DmMessageModel.aggregate([
+      {
+        $match: {
+          $or: [{ sender: username }, { recipient: username }],
+          deletedFor: { $ne: username },
+        },
+      },
+      { $sort: { timestamp: -1 } },
+      {
+        $group: {
+          _id: '$dmKey',
+          lastMsg: { $first: '$$ROOT' },
+          unreadCount: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ['$recipient', username] },
+                    { $not: [{ $in: [username, { $ifNull: ['$readBy', []] }] }] },
+                    { $ne: ['$deletedForAll', true] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+        },
+      },
+      { $sort: { 'lastMsg.timestamp': -1 } },
+      { $limit: 100 },
+    ]);
+    return docs.map((d) => {
+      const m = d.lastMsg || {};
+      const peer = m.sender === username ? m.recipient : m.sender;
+      return {
+        peer,
+        lastTimestamp: m.timestamp || 0,
+        lastSender: m.sender || '',
+        lastIsVoice: Boolean(m.isVoice),
+        lastFileName: m.fileName || null,
+        lastFileType: m.fileType || null,
+        lastDeletedForAll: Boolean(m.deletedForAll),
+        unreadCount: d.unreadCount || 0,
+      };
+    });
+  }
+
+  const db = store.getDb();
+  const threads = [];
+  for (const list of Object.values(db.dmHistory || {})) {
+    if (!Array.isArray(list) || !list.length) continue;
+    const mine = list.filter(
+      (m) => (m.sender === username || m.recipient === username) && !(m.deletedFor || []).includes(username)
+    );
+    if (!mine.length) continue;
+    const last = mine[mine.length - 1];
+    const peer = last.sender === username ? last.recipient : last.sender;
+    const unreadCount = mine.filter(
+      (m) => m.recipient === username && !(m.readBy || []).includes(username) && !m.deletedForAll
+    ).length;
+    threads.push({
+      peer,
+      lastTimestamp: last.timestamp || 0,
+      lastSender: last.sender || '',
+      lastIsVoice: Boolean(last.isVoice),
+      lastFileName: last.fileName || null,
+      lastFileType: last.fileType || null,
+      lastDeletedForAll: Boolean(last.deletedForAll),
+      unreadCount,
+    });
+  }
+  threads.sort((a, b) => b.lastTimestamp - a.lastTimestamp);
+  return threads;
 }
 
 async function findMessageById(scope, key, msgId) {
@@ -857,6 +938,7 @@ module.exports = {
   pushRoomMessage,
   getDmHistory,
   pushDmMessage,
+  listDmThreadsForUser,
   findMessageById,
   updateMessage,
   updateMessageArrayField,

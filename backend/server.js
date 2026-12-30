@@ -1355,6 +1355,37 @@ app.get('/api/users/search', requireAuth, async (req, res) => {
   res.json({ users: results });
 });
 
+const ALLOWED_REACTIONS = ['like', 'love', 'celebrate', 'support', 'insightful'];
+
+function enrichPost(p, userMap) {
+  const authorUser = userMap.get(p.author);
+  const reactions = (p.reactions && typeof p.reactions === 'object' && !Array.isArray(p.reactions))
+    ? { ...p.reactions }
+    : {};
+  // Backfill legacy likes into reactions map if not already present
+  for (const u of p.likes || []) {
+    if (!reactions[u]) reactions[u] = 'like';
+  }
+  const comments = Array.isArray(p.comments)
+    ? p.comments.map((cm) => {
+        const cu = userMap.get(cm.author);
+        return {
+          ...cm,
+          authorName: cu?.name || cm.authorName || cm.author,
+          authorAvatar: cu?.avatarUrl || null,
+        };
+      })
+    : [];
+  return {
+    ...p,
+    authorName: authorUser?.name || p.authorName || p.author,
+    authorAvatar: authorUser?.avatarUrl || null,
+    authorOnline: isUserOnline(p.author),
+    reactions,
+    comments,
+  };
+}
+
 app.get('/api/users/:username/profile', requireAuth, async (req, res) => {
   const target = await db.findUser(req.params.username);
   if (!target || target.banned) {
@@ -1362,7 +1393,11 @@ app.get('/api/users/:username/profile', requireAuth, async (req, res) => {
   }
   const me = req.user;
   const isSelf = me.username === target.username;
-  const posts = await db.listPosts({ author: target.username, limit: 60 });
+  const [posts, allUsers] = await Promise.all([
+    db.listPosts({ author: target.username, limit: 60 }),
+    db.listUsers(),
+  ]);
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
   res.json({
     profile: {
       ...sanitize(target, { includeEmail: isSelf || me.role === 'admin' }),
@@ -1373,7 +1408,7 @@ app.get('/api/users/:username/profile', requireAuth, async (req, res) => {
       requestedByMe: (me.outgoingRequests || []).includes(target.username),
       requestedMe: (me.incomingRequests || []).includes(target.username),
     },
-    posts,
+    posts: posts.map((p) => enrichPost(p, userMap)),
   });
 });
 
@@ -1381,6 +1416,28 @@ app.get('/api/users/:username/key', requireAuth, async (req, res) => {
   const target = await db.findUser(req.params.username);
   if (!target) return res.status(404).json({ error: 'User not found.' });
   res.json({ username: target.username, publicKey: target.publicKey || null });
+});
+
+app.get('/api/dm-threads', requireAuth, async (req, res) => {
+  const [rawThreads, allUsers] = await Promise.all([
+    db.listDmThreadsForUser(req.user.username),
+    db.listUsers(),
+  ]);
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+  const threads = rawThreads
+    .filter((t) => t.peer && t.peer !== req.user.username)
+    .map((t) => {
+      const u = userMap.get(t.peer);
+      return {
+        ...t,
+        name: u?.name || t.peer,
+        avatarUrl: u?.avatarUrl || null,
+        online: isUserOnline(t.peer),
+        publicKey: u?.publicKey || null,
+        isFriend: (req.user.friends || []).includes(t.peer),
+      };
+    });
+  res.json({ threads });
 });
 
 app.get('/api/dm/:peer', requireAuth, async (req, res) => {
@@ -1540,16 +1597,7 @@ app.get('/api/posts', requireAuth, async (req, res) => {
 
   const [posts, allUsers] = await Promise.all([db.listPosts(opts), db.listUsers()]);
   const userMap = new Map(allUsers.map((u) => [u.username, u]));
-  const enriched = posts.map((p) => {
-    const authorUser = userMap.get(p.author);
-    return {
-      ...p,
-      authorName: authorUser?.name || p.authorName || p.author,
-      authorAvatar: authorUser?.avatarUrl || null,
-      authorOnline: isUserOnline(p.author),
-    };
-  });
-  res.json({ posts: enriched });
+  res.json({ posts: posts.map((p) => enrichPost(p, userMap)) });
 });
 
 app.post('/api/posts', requireAuth, async (req, res) => {
@@ -1570,24 +1618,105 @@ app.post('/api/posts', requireAuth, async (req, res) => {
     image: image || null,
     highlighted: Boolean(highlighted),
     likes: [],
+    reactions: {},
+    comments: [],
     createdAt: Date.now(),
   });
   await db.addAuditLog('POST_CREATE', req.user.username, post.id, post.highlighted ? 'Created highlighted post' : 'Created post');
-  broadcastToAll({ type: 'POSTS_UPDATE' });
-  res.status(201).json({ post });
+  const allUsers = await db.listUsers();
+  const enriched = enrichPost(post, new Map(allUsers.map((u) => [u.username, u])));
+  broadcastToAll({ type: 'POSTS_UPDATE', postId: post.id });
+  res.status(201).json({ post: enriched });
 });
 
 app.post('/api/posts/:id/like', requireAuth, async (req, res) => {
   const post = await db.getPostById(req.params.id);
   if (!post) return res.status(404).json({ error: 'Post not found.' });
   const likes = new Set(post.likes || []);
+  const reactions = (post.reactions && typeof post.reactions === 'object' && !Array.isArray(post.reactions))
+    ? { ...post.reactions }
+    : {};
   if (likes.has(req.user.username)) {
     likes.delete(req.user.username);
+    delete reactions[req.user.username];
   } else {
     likes.add(req.user.username);
+    reactions[req.user.username] = 'like';
   }
-  const updated = await db.updatePost(post.id, { likes: [...likes] });
-  res.json({ post: updated });
+  const updated = await db.updatePost(post.id, { likes: [...likes], reactions });
+  const allUsers = await db.listUsers();
+  const enriched = enrichPost(updated, new Map(allUsers.map((u) => [u.username, u])));
+  broadcastToAll({ type: 'POSTS_UPDATE', postId: post.id });
+  res.json({ post: enriched });
+});
+
+app.post('/api/posts/:id/react', requireAuth, async (req, res) => {
+  const post = await db.getPostById(req.params.id);
+  if (!post) return res.status(404).json({ error: 'Post not found.' });
+  const type = String(req.body?.type || 'like').trim().toLowerCase();
+  if (!ALLOWED_REACTIONS.includes(type)) {
+    return res.status(400).json({ error: 'Unsupported reaction type.' });
+  }
+  const reactions = (post.reactions && typeof post.reactions === 'object' && !Array.isArray(post.reactions))
+    ? { ...post.reactions }
+    : {};
+  for (const u of post.likes || []) {
+    if (!reactions[u]) reactions[u] = 'like';
+  }
+  if (reactions[req.user.username] === type) {
+    delete reactions[req.user.username];
+  } else {
+    reactions[req.user.username] = type;
+  }
+  const likes = Object.keys(reactions);
+  const updated = await db.updatePost(post.id, { reactions, likes });
+  const allUsers = await db.listUsers();
+  const enriched = enrichPost(updated, new Map(allUsers.map((u) => [u.username, u])));
+  broadcastToAll({ type: 'POSTS_UPDATE', postId: post.id });
+  res.json({ post: enriched });
+});
+
+app.post('/api/posts/:id/comments', requireAuth, async (req, res) => {
+  const post = await db.getPostById(req.params.id);
+  if (!post) return res.status(404).json({ error: 'Post not found.' });
+  const cleanText = String(req.body?.text || '').trim().slice(0, 500);
+  if (!cleanText) {
+    return res.status(400).json({ error: 'Comment cannot be empty.' });
+  }
+  const comment = {
+    id: `cmt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    author: req.user.username,
+    authorName: req.user.name || req.user.username,
+    text: cleanText,
+    createdAt: Date.now(),
+  };
+  const comments = [...(Array.isArray(post.comments) ? post.comments : []), comment];
+  const updated = await db.updatePost(post.id, { comments });
+  const allUsers = await db.listUsers();
+  const enriched = enrichPost(updated, new Map(allUsers.map((u) => [u.username, u])));
+  broadcastToAll({ type: 'POSTS_UPDATE', postId: post.id });
+  res.status(201).json({ post: enriched, comment });
+});
+
+app.delete('/api/posts/:id/comments/:commentId', requireAuth, async (req, res) => {
+  const post = await db.getPostById(req.params.id);
+  if (!post) return res.status(404).json({ error: 'Post not found.' });
+  const list = Array.isArray(post.comments) ? post.comments : [];
+  const target = list.find((c) => c.id === req.params.commentId);
+  if (!target) return res.status(404).json({ error: 'Comment not found.' });
+  const allowed =
+    target.author === req.user.username ||
+    post.author === req.user.username ||
+    req.user.role === 'admin';
+  if (!allowed) {
+    return res.status(403).json({ error: 'You cannot delete this comment.' });
+  }
+  const comments = list.filter((c) => c.id !== req.params.commentId);
+  const updated = await db.updatePost(post.id, { comments });
+  const allUsers = await db.listUsers();
+  const enriched = enrichPost(updated, new Map(allUsers.map((u) => [u.username, u])));
+  broadcastToAll({ type: 'POSTS_UPDATE', postId: post.id });
+  res.json({ post: enriched });
 });
 
 app.post('/api/posts/:id/highlight', requireAuth, async (req, res) => {

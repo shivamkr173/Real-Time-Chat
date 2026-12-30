@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import socket from './socket';
 import { apiFetch } from './api';
+import { IcoMonitor, IcoVolumeOff, IcoX, IcoBell } from './Icons';
 import './GroupCall.css';
 
 // Fast reachable STUN defaults (removed dead openrelay.metered.ca which caused 10s+ hangs & black screens)
@@ -395,7 +396,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       // Flash browser tab title so user notices even if looking at another tab
       titleIv = setInterval(() => {
         flip = !flip;
-        document.title = flip ? `📞 ${fromName} calling…` : origTitleRef.current;
+        document.title = flip ? `Incoming call · ${fromName}` : origTitleRef.current;
       }, 900);
 
       // Show native browser notification if granted (especially helpful when tab is hidden)
@@ -645,7 +646,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         } else {
           setPeerStatus((prev) => ({ ...prev, [peer]: 'failed' }));
           if (!hasTurnRef.current) {
-            notify(`⚠️ ${peer} ke network se direct video connect nahi hua (mobile data pe TURN/Wi-Fi try karo).`);
+            notify(`${peer} ke network se direct video connect nahi hua (mobile data pe TURN/Wi-Fi try karo).`);
           }
         }
       }
@@ -759,7 +760,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       callType: callTypeRef.current,
       room,
     });
-    notify(`📞 Calling ${target} to join...`);
+    notify(`Calling ${target} to join...`);
   }, [notify, room]);
 
   const startCall = useCallback(async (target, callType = 'audio') => {
@@ -1125,7 +1126,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       };
 
       sendMediaState(mutedRef.current, false, true);
-      notify('🖥️ Screen share started');
+      notify('Screen share started');
     } catch (err) {
       if (err?.name === 'NotSupportedError') {
         notify('Is mobile browser par screen share supported nahi hai — laptop/PC Chrome/Edge se share karein.');
@@ -1167,7 +1168,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       socket.on('CALL_INCOMING', (data) => {
         // NEVER auto-send CALL_DECLINE here — another tab/device with a stale callId would kill the real call!
         if (callIdRef.current && callIdRef.current !== data.callId) {
-          notify(`📞 Incoming ${data.callType === 'video' ? 'video' : 'voice'} call from ${data.from}`);
+          notify(`Incoming ${data.callType === 'video' ? 'video' : 'voice'} call from ${data.from}`);
           return;
         }
         pendingIncomingRef.current = data;
@@ -1236,7 +1237,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         }));
         ensureTimerRunning();
         if (data.username !== myUsernameRef.current) {
-          notify(`🎉 ${data.username} joined the call`);
+          notify(`${data.username} joined the call`);
         }
       }),
 
@@ -1520,8 +1521,8 @@ function VideoTile({
       )}
       <div className="gc-tile-label">
         <span>{label}</span>
-        {screenSharing && <span className="gc-muted-dot" title="Sharing screen">🖥️</span>}
-        {muted && <span className="gc-muted-dot" title="Muted">🔇</span>}
+        {screenSharing && <span className="gc-muted-dot" title="Sharing screen"><IcoMonitor size={12} /></span>}
+        {muted && <span className="gc-muted-dot" title="Muted"><IcoVolumeOff size={12} /></span>}
       </div>
     </div>
   );
@@ -1572,7 +1573,7 @@ function AddToCallModal({ friends = [], participants = [], invited = [], onInvit
             <h3>Add Friend to Call</h3>
             <p>Apna koi bhi online friend add karo — zaroori nahi wo dusre members ka bhi friend ho.</p>
           </div>
-          <button className="gc-add-close" onClick={onClose} title="Close">✕</button>
+          <button className="gc-add-close" onClick={onClose} title="Close"><IcoX size={15} /></button>
         </div>
 
         <input
@@ -1849,8 +1850,8 @@ export function GroupCallOverlay({
                 <span>{isVideo ? 'Incoming Video Call' : 'Incoming Voice Call'}</span>
               </span>
               {ringBlocked && onEnableRingSound && (
-                <button className="gc-sound-chip" onClick={onEnableRingSound} title="Tap to play ringtone">
-                  🔊 Ring Sound
+                <button className="gc-sound-chip icon-chip" onClick={onEnableRingSound} title="Tap to play ringtone">
+                  <IcoBell size={12} /> Ring Sound
                 </button>
               )}
             </div>

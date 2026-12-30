@@ -1,5 +1,19 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { apiFetch } from './api';
+import {
+  IcoShield,
+  IcoRefresh,
+  IcoUsers,
+  IcoMessage,
+  IcoLock,
+  IcoStar,
+  IcoBell,
+  IcoLaptop,
+  IcoCheck,
+  IcoAlert,
+  IcoFile,
+  IcoSliders,
+} from './Icons';
 import './AdminPanel.css';
 
 export default function AdminPanel({ token, currentUser, onBackToChat, onLogout }) {
@@ -214,8 +228,8 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
           </div>
         </div>
         <div className="admin-header-right">
-          <span className="admin-user-pill">🛡️ {currentUser.username}</span>
-          <button className="admin-refresh-btn" onClick={loadOverview}>↻ Refresh</button>
+          <span className="admin-user-pill icon-chip"><IcoShield size={13} /> {currentUser.username}</span>
+          <button className="admin-refresh-btn icon-chip" onClick={loadOverview}><IcoRefresh size={13} /> Refresh</button>
           <button className="admin-logout-btn" onClick={onLogout}>Logout</button>
         </div>
       </header>
@@ -225,15 +239,15 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
 
       <nav className="admin-tabs">
         {[
-          ['overview', '📊 Overview'],
-          ['users', `👥 Users (${data?.users?.length || 0})`],
-          ['rooms', `💬 Rooms (${data?.rooms?.length || 0})`],
-          ['filter', `🛡️ Content Filter (${data?.blockedWords?.length || 0})`],
-          ['logs', '📜 Audit Logs'],
+          ['overview', <><IcoSliders size={13} /> Overview</>],
+          ['users', <><IcoUsers size={13} /> Users ({data?.users?.length || 0})</>],
+          ['rooms', <><IcoMessage size={13} /> Rooms ({data?.rooms?.length || 0})</>],
+          ['filter', <><IcoShield size={13} /> Content Filter ({data?.blockedWords?.length || 0})</>],
+          ['logs', <><IcoFile size={13} /> Audit Logs</>],
         ].map(([key, label]) => (
           <button
             key={key}
-            className={`admin-tab ${tab === key ? 'active' : ''}`}
+            className={`admin-tab icon-chip ${tab === key ? 'active' : ''}`}
             onClick={() => setTab(key)}
           >
             {label}
@@ -252,7 +266,7 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                   <div className="stat-card">
                     <span className="stat-label">Total Users</span>
                     <span className="stat-val">{data.stats.totalUsers}</span>
-                    <span className="stat-sub" style={{ color: '#6bcb77' }}>✓ {data.stats.verifiedUsers ?? data.stats.totalUsers} verified</span>
+                    <span className="stat-sub icon-chip" style={{ color: '#6bcb77' }}><IcoCheck size={11} /> {data.stats.verifiedUsers ?? data.stats.totalUsers} verified</span>
                   </div>
                   <div className="stat-card green">
                     <span className="stat-label">Online Now</span>
@@ -261,7 +275,7 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                   <div className="stat-card cyan">
                     <span className="stat-label">Posts &amp; Highlights</span>
                     <span className="stat-val">{data.stats.totalPosts || 0}</span>
-                    <span className="stat-sub" style={{ color: '#ffd93d' }}>⭐ {data.stats.highlightedPosts || 0} highlighted</span>
+                    <span className="stat-sub icon-chip" style={{ color: '#ffd93d' }}><IcoStar size={11} filled /> {data.stats.highlightedPosts || 0} highlighted</span>
                   </div>
                   <div className="stat-card">
                     <span className="stat-label">Room Messages</span>
@@ -270,19 +284,19 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                   <div className="stat-card purple">
                     <span className="stat-label">Encrypted DMs (E2EE)</span>
                     <span className="stat-val">{data.stats.totalEncryptedDms}</span>
-                    <span className="stat-sub">🔒 Ciphertext only — unreadable</span>
+                    <span className="stat-sub icon-chip"><IcoLock size={11} /> Ciphertext only — unreadable</span>
                   </div>
                   <div className="stat-card red">
                     <span className="stat-label">System Status</span>
                     <span className="stat-val" style={{ fontSize: 16 }}>{data.database || 'Active'}</span>
-                    <span className="stat-sub" style={{ color: data.emailConfigured ? '#6bcb77' : '#ffd93d' }}>
-                      {data.emailConfigured ? '📧 Gmail SMTP Active' : '⚠️ SMTP Not Set'}
+                    <span className="stat-sub icon-chip" style={{ color: data.emailConfigured ? '#6bcb77' : '#ffd93d' }}>
+                      {data.emailConfigured ? <><IcoBell size={11} /> Mail Active</> : <><IcoAlert size={11} /> Mail Not Set</>}
                     </span>
                   </div>
                 </div>
 
                 <div className="admin-card">
-                  <h2>📢 Broadcast System Announcement</h2>
+                  <h2 className="icon-chip"><IcoBell size={16} /> Broadcast System Announcement</h2>
                   <p className="card-desc">Send an instant announcement to all rooms or a specific room.</p>
                   <form className="announce-form" onSubmit={handleAnnounce}>
                     <select
@@ -314,7 +328,7 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                   <input
                     className="admin-input"
                     type="text"
-                    placeholder="🔍 Search users..."
+                    placeholder="Search users..."
                     value={userSearch}
                     onChange={(e) => setUserSearch(e.target.value)}
                   />
@@ -353,15 +367,15 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                           </td>
                           <td>
                             {u.emailVerified !== false ? (
-                              <span style={{ color: '#6bcb77', fontSize: 12, fontWeight: 600 }}>✓ Verified</span>
+                              <span className="icon-chip" style={{ color: '#6bcb77', fontSize: 12, fontWeight: 600 }}><IcoCheck size={12} /> Verified</span>
                             ) : (
-                              <span style={{ color: '#ffd93d', fontSize: 12, fontWeight: 600 }}>⏳ Pending</span>
+                              <span style={{ color: '#ffd93d', fontSize: 12, fontWeight: 600 }}>Pending</span>
                             )}
                           </td>
                           <td>
                             <span className={`status-dot ${u.online ? 'on' : 'off'}`} />
                             {u.online ? 'Online' : 'Offline'}
-                            <div className="muted-txt" style={{ fontSize: 10 }}>🖥️ {u.sessionCount || 0} sessions</div>
+                            <div className="muted-txt icon-chip" style={{ fontSize: 10 }}><IcoLaptop size={10} /> {u.sessionCount || 0} sessions</div>
                           </td>
                           <td>
                             <span className={`role-tag ${u.role}`}>{u.role}</span>
@@ -466,7 +480,7 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                         checked={newRoomPrivate}
                         onChange={(e) => setNewRoomPrivate(e.target.checked)}
                       />
-                      🔒 Private Encrypted Room
+                      <span className="icon-chip"><IcoLock size={13} /> Private Encrypted Room</span>
                     </label>
                     <button type="submit" className="admin-primary-btn">Create Room</button>
                   </form>
@@ -489,7 +503,11 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                         {data.rooms.map((r) => (
                           <tr key={r.name}>
                             <td><strong>#{r.name}</strong></td>
-                            <td>{r.isPrivate ? '🔒 Private E2EE' : '🌐 Public'}</td>
+                            <td>
+                              <span className="icon-chip">
+                                {r.isPrivate ? <><IcoLock size={12} /> Private E2EE</> : 'Public'}
+                              </span>
+                            </td>
                             <td>{r.activeMembers?.length || 0}</td>
                             <td>{r.messageCount}</td>
                             <td>
@@ -512,7 +530,7 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
 
             {tab === 'filter' && data && (
               <div className="admin-card">
-                <h2>🛡️ Content &amp; Profanity Filter</h2>
+                <h2 className="icon-chip"><IcoShield size={16} /> Content &amp; Profanity Filter</h2>
                 <p className="card-desc">
                   Words added here are automatically masked with <code>***</code> in public rooms and logged.
                 </p>
@@ -544,11 +562,11 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
             {tab === 'logs' && data && (
               <div className="admin-card">
                 <div className="toolbar-row">
-                  <h2>📜 Security &amp; Audit Logs</h2>
+                  <h2 className="icon-chip"><IcoFile size={16} /> Security &amp; Audit Logs</h2>
                   <input
                     className="admin-input"
                     type="text"
-                    placeholder="🔍 Filter logs..."
+                    placeholder="Filter logs..."
                     value={logFilter}
                     onChange={(e) => setLogFilter(e.target.value)}
                   />

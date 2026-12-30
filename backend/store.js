@@ -207,7 +207,10 @@ function sanitizeUser(user, { includeEmail = true } = {}) {
     twoFactorEnabled: Boolean(user.twoFactorEnabled),
     backupCodesRemaining: Array.isArray(user.twoFactorBackupHashes) ? user.twoFactorBackupHashes.length : 0,
     savedPosts: Array.isArray(user.savedPosts) ? user.savedPosts : [],
-    isPrivateAccount: Boolean(user.isPrivateAccount),
+    isPrivateAccount: Boolean(user.isPrivateAccount || user.accountMode === 'private'),
+    accountMode: ['public', 'personal', 'private'].includes(user.accountMode)
+      ? user.accountMode
+      : (user.isPrivateAccount ? 'private' : 'public'),
     closeFriends: Array.isArray(user.closeFriends) ? user.closeFriends : [],
     blockedUsers: Array.isArray(user.blockedUsers) ? user.blockedUsers : [],
     hiddenWords: Array.isArray(user.hiddenWords) ? user.hiddenWords : [],

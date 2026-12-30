@@ -75,7 +75,10 @@ export default function SettingsView({
   const avatarRef = useRef(null);
 
   // Sync user prefs locally for snappy toggles
-  const isPrivate = Boolean(currentUser?.isPrivateAccount);
+  const isPrivate = Boolean(currentUser?.isPrivateAccount || currentUser?.accountMode === 'private');
+  const accountMode = ['public', 'personal', 'private'].includes(currentUser?.accountMode)
+    ? currentUser.accountMode
+    : (isPrivate ? 'private' : 'public');
   const closeFriends = Array.isArray(currentUser?.closeFriends) ? currentUser.closeFriends : [];
   const blockedUsers = Array.isArray(currentUser?.blockedUsers) ? currentUser.blockedUsers : [];
   const hiddenWords = Array.isArray(currentUser?.hiddenWords) ? currentUser.hiddenWords : [];
@@ -401,7 +404,12 @@ export default function SettingsView({
 
             <div className="ig-set-group">
               <div className="ig-set-group-title">Who can see your content</div>
-              <SettingsRow icon={IcoLock} label="Account privacy" value={isPrivate ? 'Private' : 'Public'} onClick={() => setSection('privacy')} />
+              <SettingsRow
+                icon={IcoLock}
+                label="Account privacy"
+                value={accountMode.charAt(0).toUpperCase() + accountMode.slice(1)}
+                onClick={() => setSection('privacy')}
+              />
               <SettingsRow icon={IcoStar} label="Close Friends" value={closeFriends.length} onClick={() => setSection('closeFriends')} />
               <SettingsRow icon={IcoBan} label="Blocked" value={blockedUsers.length} onClick={() => setSection('blocked')} />
             </div>
@@ -559,27 +567,44 @@ export default function SettingsView({
         {section === 'privacy' && (
           <div className="pp-tab-body pp-card">
             <div className="modal-form">
-              <label className="alert-pref-row">
-                <input
-                  type="checkbox"
-                  checked={isPrivate}
-                  disabled={savingSetting}
-                  onChange={(e) =>
-                    updateSettings(
-                      { isPrivateAccount: e.target.checked },
-                      e.target.checked ? 'Account is now Private' : 'Account is now Public'
-                    )
-                  }
-                />
-                <div>
-                  <strong>Private account</strong>
-                  <span>
-                    Jab account Private hota hai, sirf aapke Friends hi aapki posts aur highlights dekh sakte hain.
-                  </span>
-                </div>
-              </label>
+              {[
+                {
+                  val: 'public',
+                  title: 'Public account',
+                  desc: 'Anyone on KRCC can view your profile, posts, highlights, and friends list.',
+                },
+                {
+                  val: 'personal',
+                  title: 'Personal account',
+                  desc: 'Shows a Personal badge on your profile — friends see full activity, discoverable to everyone.',
+                },
+                {
+                  val: 'private',
+                  title: 'Private account',
+                  desc: 'Only accepted Friends can see your posts, highlights, and friends list (Instagram-style lock).',
+                },
+              ].map((opt) => (
+                <label key={opt.val} className="alert-pref-row">
+                  <input
+                    type="radio"
+                    name="accountMode"
+                    checked={accountMode === opt.val}
+                    disabled={savingSetting}
+                    onChange={() =>
+                      updateSettings(
+                        { accountMode: opt.val },
+                        `Account switched to ${opt.title}`
+                      )
+                    }
+                  />
+                  <div>
+                    <strong>{opt.title}</strong>
+                    <span>{opt.desc}</span>
+                  </div>
+                </label>
+              ))}
               <p className="ig-hint-txt">
-                Current status: <strong>{isPrivate ? 'Private (Friends only)' : 'Public (Everyone on KRCC)'}</strong>
+                Current mode: <strong style={{ textTransform: 'capitalize' }}>{accountMode}</strong>
               </p>
             </div>
           </div>

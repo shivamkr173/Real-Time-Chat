@@ -36,6 +36,7 @@ const userSchema = new mongoose.Schema({
   twoFactorChallengeExpiry: { type: Number, default: null },
   savedPosts: { type: [String], default: [] },
   isPrivateAccount: { type: Boolean, default: false },
+  accountMode: { type: String, enum: ['public', 'personal', 'private'], default: 'public' },
   closeFriends: { type: [String], default: [] },
   blockedUsers: { type: [String], default: [] },
   hiddenWords: { type: [String], default: [] },
@@ -70,6 +71,9 @@ const roomSchema = new mongoose.Schema({
   name: { type: String, required: true, unique: true },
   isPrivate: { type: Boolean, default: false },
   createdBy: { type: String, default: 'system' },
+  joinCode: { type: String, default: null, index: true },
+  approvedMembers: { type: [String], default: [] },
+  pendingMembers: { type: mongoose.Schema.Types.Mixed, default: () => [] },
 });
 
 const roomMessageSchema = new mongoose.Schema({
@@ -209,6 +213,29 @@ const capsuleSchema = new mongoose.Schema({
   createdAt: { type: Number, default: () => Date.now(), index: true },
 });
 
+const groupSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  name: { type: String, required: true },
+  createdBy: { type: String, required: true },
+  members: { type: [String], default: [], index: true },
+  avatarUrl: { type: String, default: null },
+  createdAt: { type: Number, default: () => Date.now() },
+  lastMessageAt: { type: Number, default: () => Date.now(), index: true },
+});
+
+const groupMessageSchema = new mongoose.Schema({
+  id: { type: String, required: true, index: true },
+  groupId: { type: String, required: true, index: true },
+  sender: { type: String, required: true },
+  text: { type: String, default: '' },
+  file: { type: String, default: null },
+  fileName: { type: String, default: null },
+  fileType: { type: String, default: null },
+  fileSize: { type: Number, default: null },
+  isVoice: { type: Boolean, default: false },
+  timestamp: { type: Number, default: () => Date.now(), index: true },
+});
+
 const UserModel = mongoose.model('User', userSchema);
 const SessionModel = mongoose.model('Session', sessionSchema);
 const RoomModel = mongoose.model('Room', roomSchema);
@@ -220,6 +247,8 @@ const SettingModel = mongoose.model('Setting', settingSchema);
 const AuditLogModel = mongoose.model('AuditLog', auditLogSchema);
 const NotificationModel = mongoose.model('Notification', notificationSchema);
 const CapsuleModel = mongoose.model('Capsule', capsuleSchema);
+const GroupModel = mongoose.model('Group', groupSchema);
+const GroupMessageModel = mongoose.model('GroupMessage', groupMessageSchema);
 
 function normalizeMongoUri(raw) {
   const m = (raw || '').trim().match(/^(mongodb(?:\+srv)?:\/\/)([^:]+):(.*)@([^@\/]+)(\/.*)?$/);
@@ -465,17 +494,59 @@ async function listRooms() {
   return store.getDb().rooms;
 }
 
-async function ensureRoom(name, isPrivate = false, createdBy = 'system') {
+async function getRoom(name) {
+  if (mongoConnected) {
+    return RoomModel.findOne({ name }).lean();
+  }
+  return (store.getDb().rooms || []).find((r) => r.name === name) || null;
+}
+
+async function getRoomByJoinCode(code) {
+  const clean = String(code || '').trim().toUpperCase();
+  if (!clean) return null;
+  if (mongoConnected) {
+    return RoomModel.findOne({ isPrivate: true, joinCode: clean }).lean();
+  }
+  return (store.getDb().rooms || []).find((r) => r.isPrivate && String(r.joinCode || '').toUpperCase() === clean) || null;
+}
+
+async function updateRoom(name, patch) {
+  if (mongoConnected) {
+    return RoomModel.findOneAndUpdate({ name }, { $set: patch }, { returnDocument: 'after' }).lean();
+  }
+  const db = store.getDb();
+  const room = (db.rooms || []).find((r) => r.name === name);
+  if (!room) return null;
+  Object.assign(room, patch);
+  store.saveDb();
+  return room;
+}
+
+async function ensureRoom(name, isPrivate = false, createdBy = 'system', joinCode = null) {
   if (mongoConnected) {
     const existing = await RoomModel.findOne({ name }).lean();
     if (!existing) {
-      await RoomModel.create({ name, isPrivate, createdBy });
+      await RoomModel.create({
+        name,
+        isPrivate,
+        createdBy,
+        joinCode: isPrivate ? (joinCode || null) : null,
+        approvedMembers: isPrivate && createdBy && createdBy !== 'system' ? [createdBy] : [],
+        pendingMembers: [],
+      });
     }
     return RoomModel.find({}).lean();
   }
   const db = store.getDb();
   if (!db.rooms.find((r) => r.name === name)) {
-    db.rooms.push({ name, isPrivate, createdBy });
+    db.rooms.push({
+      name,
+      isPrivate,
+      createdBy,
+      joinCode: isPrivate ? (joinCode || null) : null,
+      approvedMembers: isPrivate && createdBy && createdBy !== 'system' ? [createdBy] : [],
+      pendingMembers: [],
+    });
     store.saveDb();
   }
   return db.rooms;
@@ -1138,6 +1209,89 @@ async function deleteCapsule(id) {
   return true;
 }
 
+// ─────────────────────────────────────────────
+// Normal Messages Group Chats
+// ─────────────────────────────────────────────
+async function createGroup(groupObj) {
+  if (mongoConnected) {
+    const doc = await GroupModel.create(groupObj);
+    return doc.toObject();
+  }
+  const db = store.getDb();
+  if (!Array.isArray(db.groups)) db.groups = [];
+  db.groups.unshift(groupObj);
+  store.saveDb();
+  return groupObj;
+}
+
+async function getGroupById(id) {
+  if (mongoConnected) {
+    return GroupModel.findOne({ id }).lean();
+  }
+  const db = store.getDb();
+  return (db.groups || []).find((g) => g.id === id) || null;
+}
+
+async function listGroupsForUser(username) {
+  if (mongoConnected) {
+    return GroupModel.find({ members: username }).sort({ lastMessageAt: -1 }).lean();
+  }
+  const db = store.getDb();
+  return (db.groups || [])
+    .filter((g) => Array.isArray(g.members) && g.members.includes(username))
+    .sort((a, b) => (b.lastMessageAt || 0) - (a.lastMessageAt || 0));
+}
+
+async function updateGroup(id, patch) {
+  if (mongoConnected) {
+    return GroupModel.findOneAndUpdate({ id }, { $set: patch }, { returnDocument: 'after' }).lean();
+  }
+  const db = store.getDb();
+  const g = (db.groups || []).find((x) => x.id === id);
+  if (!g) return null;
+  Object.assign(g, patch);
+  store.saveDb();
+  return g;
+}
+
+async function deleteGroup(id) {
+  if (mongoConnected) {
+    await GroupModel.deleteOne({ id });
+    await GroupMessageModel.deleteMany({ groupId: id });
+    return true;
+  }
+  const db = store.getDb();
+  db.groups = (db.groups || []).filter((x) => x.id !== id);
+  if (db.groupHistory) delete db.groupHistory[id];
+  store.saveDb();
+  return true;
+}
+
+async function pushGroupMessage(msg) {
+  if (mongoConnected) {
+    const doc = await GroupMessageModel.create(msg);
+    await GroupModel.updateOne({ id: msg.groupId }, { $set: { lastMessageAt: msg.timestamp || Date.now() } });
+    return doc.toObject();
+  }
+  const db = store.getDb();
+  if (!db.groupHistory) db.groupHistory = {};
+  if (!Array.isArray(db.groupHistory[msg.groupId])) db.groupHistory[msg.groupId] = [];
+  db.groupHistory[msg.groupId].push(msg);
+  const g = (db.groups || []).find((x) => x.id === msg.groupId);
+  if (g) g.lastMessageAt = msg.timestamp || Date.now();
+  store.saveDb();
+  return msg;
+}
+
+async function getGroupMessages(groupId, limit = 120) {
+  if (mongoConnected) {
+    const docs = await GroupMessageModel.find({ groupId }).sort({ timestamp: -1 }).limit(limit).lean();
+    return docs.reverse();
+  }
+  const db = store.getDb();
+  return ((db.groupHistory && db.groupHistory[groupId]) || []).slice(-limit);
+}
+
 module.exports = {
   initDb,
   isMongoConnected,
@@ -1197,4 +1351,14 @@ module.exports = {
   listCapsulesForUser,
   updateCapsule,
   deleteCapsule,
+  getRoom,
+  getRoomByJoinCode,
+  updateRoom,
+  createGroup,
+  getGroupById,
+  listGroupsForUser,
+  updateGroup,
+  deleteGroup,
+  pushGroupMessage,
+  getGroupMessages,
 };

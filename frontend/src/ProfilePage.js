@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { apiFetch } from './api';
 import { PostComposer, PostCard } from './PostCard';
 import SettingsView from './SettingsView';
+import FriendsListModal from './FriendsListModal';
 import {
   IcoGrid,
   IcoStar,
@@ -58,6 +59,7 @@ export default function ProfilePage({
   savingPrefs,
   handleSaveEmailPrefs,
   onOpenProfile,
+  onMessageFriend,
   onOpenAdmin,
   onLogout,
   showToast,
@@ -66,6 +68,7 @@ export default function ProfilePage({
   const [settingsSection, setSettingsSection] = useState('menu');
   const [contentTab, setContentTab] = useState('posts'); // 'posts' | 'highlights' | 'saved'
   const [showComposer, setShowComposer] = useState(false);
+  const [showFriendsModal, setShowFriendsModal] = useState(false);
   const [savedPosts, setSavedPosts] = useState([]);
   const [loadingSaved, setLoadingSaved] = useState(false);
   const [suggestions, setSuggestions] = useState([]);
@@ -248,7 +251,11 @@ export default function ProfilePage({
         <div className="ig-pp-topbar">
           <div className="ig-pp-handle">
             <span>{username}</span>
-            {currentUser?.isPrivateAccount && <span className="ig-priv-dot" title="Private account">Private</span>}
+            {(currentUser?.accountMode === 'personal' || currentUser?.accountMode === 'private' || currentUser?.isPrivateAccount) && (
+              <span className="ig-priv-dot" title="Account type">
+                {currentUser?.accountMode === 'private' || currentUser?.isPrivateAccount ? 'Private' : 'Personal'}
+              </span>
+            )}
           </div>
           <div className="ig-pp-top-actions">
             <button
@@ -295,10 +302,16 @@ export default function ProfilePage({
                 <strong>{activePosts.length}</strong>
                 <span>posts</span>
               </div>
-              <div className="pp-stat">
+              <button
+                type="button"
+                className="pp-stat"
+                onClick={() => setShowFriendsModal(true)}
+                style={{ border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, textAlign: 'left' }}
+                title="View your friends"
+              >
                 <strong>{friends.length}</strong>
-                <span>friends</span>
-              </div>
+                <span style={{ color: '#2dd4bf' }}>friends</span>
+              </button>
               <div className="pp-stat">
                 <strong>{highlightedPosts.length}</strong>
                 <span>highlights</span>
@@ -522,6 +535,19 @@ export default function ProfilePage({
               <IcoShield size={13} /> Open Admin Control Center
             </button>
           </div>
+        )}
+
+        {showFriendsModal && (
+          <FriendsListModal
+            targetUsername={username}
+            targetName={profileName || username}
+            token={token}
+            isSelf={true}
+            onClose={() => setShowFriendsModal(false)}
+            onOpenProfile={onOpenProfile}
+            onMessage={onMessageFriend}
+            showToast={showToast}
+          />
         )}
       </div>
     </div>

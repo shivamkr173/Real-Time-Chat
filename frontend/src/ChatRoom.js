@@ -9,6 +9,9 @@ import SearchPage from './SearchPage';
 import ProfilePage from './ProfilePage';
 import KrccLogo from './KrccLogo';
 import CapsulesPanel from './CapsulesPanel';
+import FriendsListModal from './FriendsListModal';
+import CreateGroupModal from './GroupChatModal';
+import GroupChatView from './GroupChatView';
 import {
   IcoLock,
   IcoUsers,
@@ -486,6 +489,29 @@ export default function ChatRoom({
   const [showNewRoom, setShowNewRoom] = useState(false);
   const [newRoomName, setNewRoomName] = useState('');
   const [newRoomPrivate, setNewRoomPrivate] = useState(false);
+  const [newRoomJoinCode, setNewRoomJoinCode] = useState('');
+  const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [joinCodeBusy, setJoinCodeBusy] = useState(false);
+  const [friendsModalTarget, setFriendsModalTarget] = useState(null); // { username, name, isSelf }
+  const [groups, setGroups] = useState([]);
+  const [activeGroup, setActiveGroup] = useState(null);
+  const [showNewGroup, setShowNewGroup] = useState(false);
+
+  const fetchGroups = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/groups', { token });
+      const list = res.groups || [];
+      setGroups(list);
+      setActiveGroup((prev) => (prev ? list.find((g) => g.id === prev.id) || null : null));
+    } catch {}
+  }, [token]);
+
+  useEffect(() => {
+    fetchGroups();
+    const offGrp = socket.on('GROUPS_UPDATE', () => fetchGroups());
+    const offGrpMsg = socket.on('GROUP_MESSAGE', () => fetchGroups());
+    return () => { offGrp(); offGrpMsg(); };
+  }, [fetchGroups]);
 
   // Profile & Account fields (used by ProfilePage)
   const [profileName, setProfileName] = useState(currentUser.name || currentUser.username);
@@ -1562,17 +1588,95 @@ export default function ChatRoom({
       const res = await apiFetch('/api/rooms', {
         method: 'POST',
         token,
-        body: { name: newRoomName.trim(), isPrivate: newRoomPrivate },
+        body: {
+          name: newRoomName.trim(),
+          isPrivate: newRoomPrivate,
+          joinCode: newRoomPrivate ? newRoomJoinCode.trim() : undefined,
+        },
       });
       setRoomsList(res.rooms || []);
       const created = newRoomName.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+      const generatedCode = res.room?.joinCode;
       setNewRoomName('');
       setNewRoomPrivate(false);
+      setNewRoomJoinCode('');
       setShowNewRoom(false);
+      setActiveGroup(null);
       openRoomChat(created);
+      if (generatedCode) {
+        showToast(`Private room #${created} created! Join Code: ${generatedCode}`);
+      }
     } catch (err) {
       alert(err.message);
     }
+  };
+
+  const handleJoinRoomByCode = async (e) => {
+    e.preventDefault();
+    const code = joinCodeInput.trim().toUpperCase();
+    if (!code) return;
+    setJoinCodeBusy(true);
+    try {
+      const res = await apiFetch('/api/rooms/join-by-code', {
+        method: 'POST',
+        token,
+        body: { code },
+      });
+      setJoinCodeInput('');
+      if (res.status === 'approved') {
+        const refreshed = await apiFetch('/api/rooms', { token });
+        setRoomsList(refreshed.rooms || []);
+        setActiveGroup(null);
+        openRoomChat(res.roomName);
+        showToast(`Joined private room #${res.roomName}`);
+      } else {
+        showToast(res.message || 'Request sent to room admin for approval!');
+      }
+    } catch (err) {
+      showToast(err.message || 'Invalid room code');
+    } finally {
+      setJoinCodeBusy(false);
+    }
+  };
+
+  const handleApproveRoomReq = async (roomName, targetUser) => {
+    try {
+      const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomName)}/requests/${encodeURIComponent(targetUser)}/approve`, {
+        method: 'POST',
+        token,
+      });
+      setRoomsList(res.rooms || []);
+      showToast(`Approved @${targetUser} for #${roomName}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+
+  const handleRejectRoomReq = async (roomName, targetUser) => {
+    try {
+      const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomName)}/requests/${encodeURIComponent(targetUser)}/reject`, {
+        method: 'POST',
+        token,
+      });
+      setRoomsList(res.rooms || []);
+      showToast(`Rejected @${targetUser}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+
+  const handleUnfriend = async (targetUser) => {
+    await apiFetch(`/api/friends/${encodeURIComponent(targetUser)}/unfriend`, {
+      method: 'POST',
+      token,
+    });
+    setFriends((prev) => prev.filter((f) => f.username !== targetUser));
+    setViewProfileData((prev) => (
+      prev && prev.profile?.username === targetUser
+        ? { ...prev, profile: { ...prev.profile, isFriend: false, friendCount: Math.max(0, (prev.profile.friendCount || 1) - 1) } }
+        : prev
+    ));
+    showToast(`Unfriended @${targetUser}`);
   };
 
   const openUserProfile = async (targetUsername) => {
@@ -1939,8 +2043,18 @@ export default function ChatRoom({
               />
               <label className="modal-chk">
                 <input type="checkbox" checked={newRoomPrivate} onChange={(e) => setNewRoomPrivate(e.target.checked)} />
-                <span className="icon-chip"><IcoLock size={13} /> Make this a Private Encrypted Room (passphrase E2EE)</span>
+                <span className="icon-chip"><IcoLock size={13} /> Private / Personal Room (code + admin approval required)</span>
               </label>
+              {newRoomPrivate && (
+                <input
+                  className="modal-input"
+                  style={{ marginBottom: 0, textTransform: 'uppercase', letterSpacing: '0.1em' }}
+                  placeholder="Optional custom join code (auto-generated if blank)"
+                  value={newRoomJoinCode}
+                  onChange={(e) => setNewRoomJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12))}
+                  maxLength={12}
+                />
+              )}
               <button type="submit" className="btn-primary-full">Create &amp; Join</button>
             </form>
           </div>
@@ -1964,7 +2078,21 @@ export default function ChatRoom({
                 </div>
                 <div className="profile-meta-chips">
                   {viewProfileData.profile.gender && <span className="p-chip">{viewProfileData.profile.gender}</span>}
-                  <span className="p-chip icon-chip"><IcoUsers size={11} /> {viewProfileData.profile.friendCount || 0} friends</span>
+                  <button
+                    type="button"
+                    className="p-chip icon-chip"
+                    style={{ cursor: 'pointer', borderColor: 'rgba(45, 212, 191, 0.35)', color: '#2dd4bf' }}
+                    onClick={() =>
+                      setFriendsModalTarget({
+                        username: viewProfileData.profile.username,
+                        name: viewProfileData.profile.name || viewProfileData.profile.username,
+                        isSelf: Boolean(viewProfileData.profile.isSelf),
+                      })
+                    }
+                    title="View friends list"
+                  >
+                    <IcoUsers size={11} /> {viewProfileData.profile.friendCount || 0} friends
+                  </button>
                   <span className="p-chip icon-chip"><IcoCheck size={11} /> Verified</span>
                 </div>
               </div>
@@ -1988,6 +2116,7 @@ export default function ChatRoom({
                     onClick={() => {
                       const peer = viewProfileData.profile.username;
                       setViewProfileData(null);
+                      setActiveGroup(null);
                       openDmWithFriend({ username: peer, publicKey: viewProfileData.profile.publicKey });
                     }}
                   >
@@ -1998,6 +2127,20 @@ export default function ChatRoom({
                   </button>
                   <button className="btn-sm cyan icon-chip" onClick={() => { startCall(viewProfileData.profile.username, 'video'); setViewProfileData(null); }}>
                     <IcoVideo size={13} /> Video Call
+                  </button>
+                  <button
+                    className="btn-sm danger-outline"
+                    onClick={async () => {
+                      const peer = viewProfileData.profile.username;
+                      if (!window.confirm(`Unfriend @${peer}? Your chat history will stay safe.`)) return;
+                      try {
+                        await handleUnfriend(peer);
+                      } catch (err) {
+                        showToast(err.message);
+                      }
+                    }}
+                  >
+                    Unfriend
                   </button>
                 </>
               ) : viewProfileData.profile.requestedMe ? (
@@ -2481,6 +2624,11 @@ export default function ChatRoom({
                 savingPrefs={savingPrefs}
                 handleSaveEmailPrefs={handleSaveEmailPrefs}
                 onOpenProfile={openUserProfile}
+                onMessageFriend={(uname) => {
+                  const f = friends.find((x) => x.username === uname);
+                  setActiveGroup(null);
+                  openDmWithFriend({ username: uname, publicKey: f?.publicKey });
+                }}
                 onOpenAdmin={onOpenAdmin}
                 onLogout={onLogout}
                 showToast={showToast}
@@ -2540,14 +2688,59 @@ export default function ChatRoom({
                   />
                 ) : (
                   <div className="sidebar-scroll">
-                    <div className="friend-filter-box">
+                    <div className="friend-filter-box" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                       <input
                         className="friend-search-inp"
+                        style={{ flex: 1, minWidth: 0 }}
                         placeholder="Search chats..."
                         value={chatSearch}
                         onChange={(e) => setChatSearch(e.target.value)}
                       />
+                      <button
+                        type="button"
+                        className="mini-add-btn"
+                        style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                        onClick={() => setShowNewGroup(true)}
+                        title="Create group chat"
+                      >
+                        + Group
+                      </button>
                     </div>
+                    {groups
+                      .filter((g) => !chatSearch.trim() || g.name.toLowerCase().includes(chatSearch.trim().toLowerCase()))
+                      .map((g) => (
+                        <div
+                          key={g.id}
+                          className={`chat-thread-row ${activeGroup?.id === g.id ? 'active' : ''}`}
+                          onClick={() => { setActiveGroup(g); setInConversation(true); }}
+                        >
+                          <div className="chat-thread-av">
+                            <span
+                              style={{
+                                width: 40,
+                                height: 40,
+                                borderRadius: 12,
+                                background: 'linear-gradient(135deg, #0f766e, #0e7490)',
+                                color: '#f1f5f9',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              <IcoUsers size={18} />
+                            </span>
+                          </div>
+                          <div className="chat-thread-meta">
+                            <div className="chat-thread-top">
+                              <span className="chat-thread-name">{g.name}</span>
+                              <span className="chat-thread-time">{(g.members || []).length} ppl</span>
+                            </div>
+                            <div className="chat-thread-preview">
+                              {g.lastMessage ? `${g.lastSender === username ? 'You: ' : `${g.lastSender}: `}${g.lastMessage}` : 'Group chat created'}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
                     {sortedChatThreads.map((t) => {
                       const isMine = t.lastSender === username;
                       let preview = 'Encrypted message';
@@ -2641,20 +2834,87 @@ export default function ChatRoom({
                     <span className="sidebar-title">All Rooms ({roomsList.length})</span>
                     <button className="mini-add-btn" onClick={() => setShowNewRoom(true)} title="New Room">+ New</button>
                   </div>
-                  {roomsList.map((r) => (
+
+                  {/* Join hidden Private/Personal Room with Code */}
+                  <form
+                    onSubmit={handleJoinRoomByCode}
+                    style={{ display: 'flex', gap: 6, marginBottom: 10 }}
+                  >
+                    <input
+                      className="friend-search-inp"
+                      style={{ flex: 1, minWidth: 0, textTransform: 'uppercase', letterSpacing: '0.08em' }}
+                      placeholder="Enter private room code…"
+                      value={joinCodeInput}
+                      onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12))}
+                      maxLength={12}
+                    />
                     <button
-                      key={r.name}
-                      className={`room-nav-item room-card-item ${activeChat.type === 'room' && room === r.name ? 'active' : ''}`}
-                      onClick={() => openRoomChat(r.name)}
+                      type="submit"
+                      className="mini-add-btn"
+                      disabled={joinCodeBusy || !joinCodeInput.trim()}
+                      style={{ flexShrink: 0 }}
                     >
-                      <span className="room-card-ico">
-                        {r.isPrivate ? <IcoLock size={15} /> : <IcoHash size={15} />}
-                      </span>
-                      <div className="room-card-meta">
-                        <span className="room-card-name">{r.name}</span>
-                        <span className="room-card-sub">{r.isPrivate ? 'Private E2EE room' : 'Public chatroom'}</span>
-                      </div>
+                      {joinCodeBusy ? '…' : 'Join'}
                     </button>
+                  </form>
+
+                  {roomsList.map((r) => (
+                    <div key={r.name} style={{ marginBottom: 6 }}>
+                      <button
+                        className={`room-nav-item room-card-item ${!activeGroup && activeChat.type === 'room' && room === r.name ? 'active' : ''}`}
+                        onClick={() => { setActiveGroup(null); openRoomChat(r.name); }}
+                        style={{ width: '100%' }}
+                      >
+                        <span className="room-card-ico">
+                          {r.isPrivate ? <IcoLock size={15} /> : <IcoHash size={15} />}
+                        </span>
+                        <div className="room-card-meta">
+                          <span className="room-card-name">{r.name}</span>
+                          <span className="room-card-sub">
+                            {r.isPrivate
+                              ? (r.isRoomAdmin && r.joinCode ? `Code: ${r.joinCode}` : 'Private room')
+                              : 'Public chatroom'}
+                          </span>
+                        </div>
+                        {r.isRoomAdmin && r.joinCode && (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            className="mini-add-btn"
+                            style={{ marginLeft: 'auto', fontSize: 10.5, padding: '2px 7px' }}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              navigator.clipboard?.writeText(r.joinCode).catch(() => {});
+                              showToast(`Copied code ${r.joinCode}`);
+                            }}
+                          >
+                            Copy
+                          </span>
+                        )}
+                      </button>
+
+                      {/* Pending Join Requests (Admin / Room Creator only) */}
+                      {r.isRoomAdmin && Array.isArray(r.pendingMembers) && r.pendingMembers.length > 0 && (
+                        <div style={{ margin: '4px 4px 8px', padding: '8px 10px', borderRadius: 10, background: 'rgba(251, 191, 36, 0.08)', border: '1px solid rgba(251, 191, 36, 0.28)' }}>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: '#fbbf24', marginBottom: 6 }}>
+                            Join Requests ({r.pendingMembers.length})
+                          </div>
+                          {r.pendingMembers.map((pm) => (
+                            <div key={pm.username} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginTop: 4 }}>
+                              <span style={{ fontSize: 12, color: '#f1f3f6' }}>@{pm.username}</span>
+                              <div style={{ display: 'flex', gap: 4 }}>
+                                <button type="button" className="btn-sm green" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => handleApproveRoomReq(r.name, pm.username)}>
+                                  Approve
+                                </button>
+                                <button type="button" className="btn-sm danger-outline" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => handleRejectRoomReq(r.name, pm.username)}>
+                                  Reject
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   ))}
 
                   <div className="sidebar-title" style={{ marginTop: 14 }}>Online in #{room} · {roomUsers.length}</div>
@@ -2982,6 +3242,61 @@ export default function ChatRoom({
           )}
         </div>
       </div>
+
+      {activeGroup && (
+        <div style={{ position: 'fixed', inset: 0, zIndex: 90, background: '#0e1014', display: 'flex', flexDirection: 'column' }}>
+          <GroupChatView
+            group={activeGroup}
+            token={token}
+            currentUser={currentUser}
+            friends={friends}
+            onBack={() => { setActiveGroup(null); setInConversation(false); }}
+            onOpenProfile={(uname) => openUserProfile(uname)}
+            onGroupUpdated={(g) => {
+              setActiveGroup(g);
+              setGroups((prev) => prev.map((x) => (x.id === g.id ? g : x)));
+            }}
+            onGroupLeft={(gid) => {
+              setActiveGroup(null);
+              setInConversation(false);
+              setGroups((prev) => prev.filter((x) => x.id !== gid));
+            }}
+            showToast={showToast}
+          />
+        </div>
+      )}
+
+      {friendsModalTarget && (
+        <FriendsListModal
+          targetUsername={friendsModalTarget.username}
+          targetName={friendsModalTarget.name}
+          token={token}
+          isSelf={Boolean(friendsModalTarget.isSelf)}
+          onClose={() => setFriendsModalTarget(null)}
+          onOpenProfile={(uname) => openUserProfile(uname)}
+          onMessage={(uname) => {
+            const f = friends.find((x) => x.username === uname);
+            setActiveGroup(null);
+            openDmWithFriend({ username: uname, publicKey: f?.publicKey });
+          }}
+          onUnfriend={handleUnfriend}
+          showToast={showToast}
+        />
+      )}
+
+      {showNewGroup && (
+        <CreateGroupModal
+          token={token}
+          friends={friends}
+          onClose={() => setShowNewGroup(false)}
+          onCreated={(grp) => {
+            setGroups((prev) => [grp, ...prev.filter((x) => x.id !== grp.id)]);
+            setActiveGroup(grp);
+            setInConversation(true);
+          }}
+          showToast={showToast}
+        />
+      )}
     </div>
   );
 }

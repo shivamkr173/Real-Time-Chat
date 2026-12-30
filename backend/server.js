@@ -762,7 +762,7 @@ app.post('/api/auth/verify-email', async (req, res) => {
       const { token } = await issueSessionToken(user, req);
       const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
         buildFriendsDetailed(user),
-        db.listRooms(),
+        listVisibleRoomsForUser(user.username, user.role),
         db.getBlockedWords(),
       ]);
       return res.json({
@@ -792,7 +792,7 @@ app.post('/api/auth/verify-email', async (req, res) => {
 
     const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
       buildFriendsDetailed(updatedUser),
-      db.listRooms(),
+      listVisibleRoomsForUser(user.username, user.role),
       db.getBlockedWords(),
     ]);
     const { token } = await issueSessionToken(updatedUser, req);
@@ -917,7 +917,7 @@ app.post('/api/auth/google', async (req, res) => {
 
     const { token } = await issueSessionToken(user, req);
     const needsProfileCompletion = user.profileCompleted === false;
-    const roomsList = await db.listRooms();
+    const roomsList = await listVisibleRoomsForUser(user.username, user.role);
     const blockedWords = await db.getBlockedWords();
     res.json({
       ok: true,
@@ -985,7 +985,7 @@ app.post('/api/auth/complete-profile', requireAuth, async (req, res) => {
       role: updated.role,
       ...(req.sid ? { sid: req.sid } : {}),
     });
-    const roomsList = await db.listRooms();
+    const roomsList = await listVisibleRoomsForUser(updated.username, updated.role);
     const blockedWords = await db.getBlockedWords();
     res.json({
       ok: true,
@@ -1051,7 +1051,7 @@ app.post('/api/auth/login', async (req, res) => {
 
     const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
       buildFriendsDetailed(updatedUser),
-      db.listRooms(),
+      listVisibleRoomsForUser(updatedUser.username, updatedUser.role),
       db.getBlockedWords(),
     ]);
 
@@ -1121,7 +1121,7 @@ app.post('/api/auth/login/verify-2fa', async (req, res) => {
 
     const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
       buildFriendsDetailed(updatedUser),
-      db.listRooms(),
+      listVisibleRoomsForUser(updatedUser.username, updatedUser.role),
       db.getBlockedWords(),
     ]);
     const { token } = await issueSessionToken(updatedUser, req);
@@ -1487,8 +1487,12 @@ app.put('/api/auth/email-prefs', requireAuth, async (req, res) => {
 app.put('/api/auth/settings', requireAuth, async (req, res) => {
   const user = req.user;
   const patch = {};
-  if (typeof req.body?.isPrivateAccount === 'boolean') {
+  if (['public', 'personal', 'private'].includes(req.body?.accountMode)) {
+    patch.accountMode = req.body.accountMode;
+    patch.isPrivateAccount = req.body.accountMode === 'private';
+  } else if (typeof req.body?.isPrivateAccount === 'boolean') {
     patch.isPrivateAccount = req.body.isPrivateAccount;
+    patch.accountMode = req.body.isPrivateAccount ? 'private' : 'public';
   }
   if (req.body?.messagePrivacy === 'everyone' || req.body?.messagePrivacy === 'friends') {
     patch.messagePrivacy = req.body.messagePrivacy;
@@ -1628,7 +1632,7 @@ app.get('/api/account/activity', requireAuth, async (req, res) => {
 app.get('/api/auth/me', requireAuth, async (req, res) => {
   const [friendsDetailed, roomsList, blockedWords] = await Promise.all([
     buildFriendsDetailed(req.user),
-    db.listRooms(),
+    listVisibleRoomsForUser(req.user.username, req.user.role),
     db.getBlockedWords(),
   ]);
   res.json({
@@ -1766,20 +1770,173 @@ app.get('/api/ice-servers', requireAuth, async (req, res) => {
   res.json({ iceServers: servers, hasTurn });
 });
 
+function generateRoomJoinCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = require('crypto').randomBytes(6);
+  let out = '';
+  for (let i = 0; i < 6; i++) out += chars[bytes[i] % chars.length];
+  return out;
+}
+
+function isRoomAdmin(room, username, role) {
+  if (!room || !username) return false;
+  return role === 'admin' || room.createdBy === username;
+}
+
+function isRoomAccessibleBy(room, username, role) {
+  if (!room) return false;
+  if (!room.isPrivate) return true;
+  if (role === 'admin' || room.createdBy === username) return true;
+  return Array.isArray(room.approvedMembers) && room.approvedMembers.includes(username);
+}
+
+function serializeRoomForUser(room, username, role) {
+  const isOwnerOrAdmin = isRoomAdmin(room, username, role);
+  return {
+    name: room.name,
+    isPrivate: Boolean(room.isPrivate),
+    createdBy: room.createdBy || 'system',
+    isRoomAdmin: isOwnerOrAdmin,
+    memberCount: Array.isArray(room.approvedMembers) ? room.approvedMembers.length : 0,
+    ...(isOwnerOrAdmin && room.isPrivate ? {
+      joinCode: room.joinCode || null,
+      pendingMembers: Array.isArray(room.pendingMembers) ? room.pendingMembers : [],
+    } : {}),
+  };
+}
+
+async function listVisibleRoomsForUser(username, role) {
+  const all = await db.listRooms();
+  return all
+    .filter((r) => isRoomAccessibleBy(r, username, role))
+    .map((r) => serializeRoomForUser(r, username, role));
+}
+
+async function broadcastRoomsSync() {
+  const allRooms = await db.listRooms();
+  for (const [ws, client] of clients.entries()) {
+    if (ws.readyState === WebSocket.OPEN && client?.username) {
+      const visible = allRooms
+        .filter((r) => isRoomAccessibleBy(r, client.username, client.role))
+        .map((r) => serializeRoomForUser(r, client.username, client.role));
+      sendTo(ws, { type: 'ROOMS_UPDATE', rooms: visible });
+    }
+  }
+}
+
 app.get('/api/rooms', requireAuth, async (req, res) => {
-  res.json({ rooms: await db.listRooms() });
+  res.json({ rooms: await listVisibleRoomsForUser(req.user.username, req.user.role) });
 });
 
 app.post('/api/rooms', requireAuth, async (req, res) => {
-  const { name, isPrivate } = req.body || {};
+  const { name, isPrivate, joinCode } = req.body || {};
   const clean = (name || '').trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-');
   if (!clean || clean.length < 2) {
     return res.status(400).json({ error: 'Room name must be at least 2 characters.' });
   }
-  const roomsList = await db.ensureRoom(clean, Boolean(isPrivate), req.user.username);
-  await db.addAuditLog('ROOM_CREATE', req.user.username, clean, `Created ${isPrivate ? 'private encrypted' : 'public'} room #${clean}`);
-  broadcastToAll({ type: 'ROOMS_UPDATE', rooms: roomsList });
-  res.json({ rooms: roomsList });
+  const existing = await db.getRoom(clean);
+  if (existing) {
+    return res.status(409).json({ error: `Room #${clean} already exists.` });
+  }
+  const priv = Boolean(isPrivate);
+  let finalCode = null;
+  if (priv) {
+    const rawCode = String(joinCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (rawCode && rawCode.length < 4) {
+      return res.status(400).json({ error: 'Room code must be at least 4 characters.' });
+    }
+    finalCode = rawCode ? rawCode.slice(0, 12) : generateRoomJoinCode();
+    // Avoid rare code collision
+    const clash = await db.getRoomByJoinCode(finalCode);
+    if (clash) {
+      return res.status(409).json({ error: 'That room code is already in use. Choose another code.' });
+    }
+  }
+  await db.ensureRoom(clean, priv, req.user.username, finalCode);
+  await db.addAuditLog(
+    'ROOM_CREATE',
+    req.user.username,
+    clean,
+    `Created ${priv ? 'private/personal code-gated' : 'public'} room #${clean}`
+  );
+  await broadcastRoomsSync();
+  const visible = await listVisibleRoomsForUser(req.user.username, req.user.role);
+  const created = visible.find((r) => r.name === clean) || null;
+  res.json({ rooms: visible, room: created });
+});
+
+app.post('/api/rooms/join-by-code', requireAuth, async (req, res) => {
+  const code = String(req.body?.code || '').trim().toUpperCase();
+  if (!code) return res.status(400).json({ error: 'Enter the private room access code.' });
+  const room = await db.getRoomByJoinCode(code);
+  if (!room) return res.status(404).json({ error: 'Invalid room code. No private room found.' });
+
+  const me = req.user.username;
+  if (isRoomAccessibleBy(room, me, req.user.role)) {
+    return res.json({
+      ok: true,
+      status: 'approved',
+      roomName: room.name,
+      room: serializeRoomForUser(room, me, req.user.role),
+    });
+  }
+
+  const pending = Array.isArray(room.pendingMembers) ? [...room.pendingMembers] : [];
+  if (!pending.some((p) => p.username === me)) {
+    pending.push({ username: me, name: req.user.name || me, requestedAt: Date.now() });
+    await db.updateRoom(room.name, { pendingMembers: pending });
+    await broadcastRoomsSync();
+    if (room.createdBy && room.createdBy !== 'system') {
+      pushNotification({
+        recipient: room.createdBy,
+        type: 'friend_request',
+        actor: me,
+        actorName: req.user.name || me,
+        message: `${req.user.name || me} requested to join private room #${room.name} (needs approval)`,
+      });
+    }
+  }
+  res.json({
+    ok: true,
+    status: 'pending',
+    roomName: room.name,
+    message: `Code verified! Request sent to #${room.name} admin for approval.`,
+  });
+});
+
+app.post('/api/rooms/:name/requests/:target/approve', requireAuth, async (req, res) => {
+  const room = await db.getRoom(req.params.name);
+  if (!room || !room.isPrivate) return res.status(404).json({ error: 'Private room not found.' });
+  if (!isRoomAdmin(room, req.user.username, req.user.role)) {
+    return res.status(403).json({ error: 'Only the room admin can approve members.' });
+  }
+  const target = String(req.params.target || '').trim();
+  const approved = new Set(Array.isArray(room.approvedMembers) ? room.approvedMembers : []);
+  approved.add(target);
+  const pending = (Array.isArray(room.pendingMembers) ? room.pendingMembers : []).filter((p) => p.username !== target);
+  await db.updateRoom(room.name, { approvedMembers: [...approved], pendingMembers: pending });
+  await broadcastRoomsSync();
+  pushNotification({
+    recipient: target,
+    type: 'friend_accept',
+    actor: req.user.username,
+    actorName: req.user.name || req.user.username,
+    message: `Approved! You can now enter private room #${room.name}`,
+  });
+  res.json({ ok: true, rooms: await listVisibleRoomsForUser(req.user.username, req.user.role) });
+});
+
+app.post('/api/rooms/:name/requests/:target/reject', requireAuth, async (req, res) => {
+  const room = await db.getRoom(req.params.name);
+  if (!room || !room.isPrivate) return res.status(404).json({ error: 'Private room not found.' });
+  if (!isRoomAdmin(room, req.user.username, req.user.role)) {
+    return res.status(403).json({ error: 'Only the room admin can reject requests.' });
+  }
+  const target = String(req.params.target || '').trim();
+  const pending = (Array.isArray(room.pendingMembers) ? room.pendingMembers : []).filter((p) => p.username !== target);
+  await db.updateRoom(room.name, { pendingMembers: pending });
+  await broadcastRoomsSync();
+  res.json({ ok: true, rooms: await listVisibleRoomsForUser(req.user.username, req.user.role) });
 });
 
 app.get('/api/users/search', requireAuth, async (req, res) => {
@@ -1873,6 +2030,178 @@ app.get('/api/users/:username/profile', requireAuth, async (req, res) => {
     },
     posts: posts.map((p) => enrichPost(p, userMap)),
   });
+});
+
+app.get('/api/users/:username/friends', requireAuth, async (req, res) => {
+  const target = await db.findUser(req.params.username);
+  if (!target || target.banned) return res.status(404).json({ error: 'User not found.' });
+  const me = req.user;
+  const isSelf = me.username === target.username;
+  const isFriend = (me.friends || []).includes(target.username);
+  const isPrivateLocked = Boolean(target.isPrivateAccount) && !isSelf && !isFriend && me.role !== 'admin';
+  if (isPrivateLocked) {
+    return res.json({ friends: [], isPrivateLocked: true, totalCount: (target.friends || []).length });
+  }
+  const allUsers = await db.listUsers();
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+  const myFriends = new Set(me.friends || []);
+  const myOut = new Set(me.outgoingRequests || []);
+  const myIn = new Set(me.incomingRequests || []);
+  const friends = (target.friends || [])
+    .map((fname) => userMap.get(fname))
+    .filter((u) => u && !u.banned)
+    .map((u) => ({
+      username: u.username,
+      name: u.name || u.username,
+      avatarUrl: u.avatarUrl || null,
+      bio: u.bio || '',
+      online: isUserOnline(u.username),
+      isSelf: u.username === me.username,
+      isFriend: myFriends.has(u.username),
+      requestedByMe: myOut.has(u.username),
+      requestedMe: myIn.has(u.username),
+    }));
+  res.json({ friends, isPrivateLocked: false, totalCount: friends.length });
+});
+
+app.post('/api/friends/:target/unfriend', requireAuth, async (req, res) => {
+  const targetName = String(req.params.target || '').trim();
+  const me = req.user;
+  if (!targetName || targetName === me.username) {
+    return res.status(400).json({ error: 'Invalid friend.' });
+  }
+  const target = await db.findUser(targetName);
+  await db.updateUser(me.username, {
+    friends: (me.friends || []).filter((u) => u !== targetName),
+    closeFriends: (me.closeFriends || []).filter((u) => u !== targetName),
+  });
+  if (target) {
+    await db.updateUser(target.username, {
+      friends: (target.friends || []).filter((u) => u !== me.username),
+      closeFriends: (target.closeFriends || []).filter((u) => u !== me.username),
+    });
+    await syncUserFriendState(target.username);
+  }
+  await syncUserFriendState(me.username);
+  res.json({ ok: true, removed: targetName });
+});
+
+// ─────────────────────────────────────────────
+// Normal Messages Group Chats REST APIs
+// ─────────────────────────────────────────────
+async function serializeGroupForUser(group, userMap) {
+  const membersDetailed = (group.members || []).map((u) => {
+    const usr = userMap.get(u);
+    return {
+      username: u,
+      name: usr?.name || u,
+      avatarUrl: usr?.avatarUrl || null,
+      online: isUserOnline(u),
+    };
+  });
+  const msgs = await db.getGroupMessages(group.id, 1);
+  const lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
+  return {
+    id: group.id,
+    name: group.name,
+    createdBy: group.createdBy,
+    members: group.members || [],
+    membersDetailed,
+    avatarUrl: group.avatarUrl || null,
+    createdAt: group.createdAt,
+    lastMessageAt: group.lastMessageAt || group.createdAt,
+    lastMessage: lastMsg ? (lastMsg.text || (lastMsg.fileName ? `Attachment: ${lastMsg.fileName}` : '')) : '',
+    lastSender: lastMsg?.sender || '',
+  };
+}
+
+app.get('/api/groups', requireAuth, async (req, res) => {
+  const [list, allUsers] = await Promise.all([db.listGroupsForUser(req.user.username), db.listUsers()]);
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+  const groups = await Promise.all(list.map((g) => serializeGroupForUser(g, userMap)));
+  res.json({ groups });
+});
+
+app.post('/api/groups', requireAuth, async (req, res) => {
+  const cleanName = String(req.body?.name || '').trim().slice(0, 50);
+  const rawMembers = Array.isArray(req.body?.members) ? req.body.members : [];
+  if (cleanName.length < 2) {
+    return res.status(400).json({ error: 'Group name must be at least 2 characters.' });
+  }
+  const myFriends = new Set(req.user.friends || []);
+  const validFriends = [...new Set(rawMembers.map((m) => String(m || '').trim()).filter((m) => m && m !== req.user.username && myFriends.has(m)))];
+  if (validFriends.length < 1) {
+    return res.status(400).json({ error: 'Select at least 1 friend to create a group chat.' });
+  }
+  const members = [req.user.username, ...validFriends];
+  const group = await db.createGroup({
+    id: `grp-${Date.now()}-${require('crypto').randomBytes(3).toString('hex')}`,
+    name: cleanName,
+    createdBy: req.user.username,
+    members,
+    avatarUrl: null,
+    createdAt: Date.now(),
+    lastMessageAt: Date.now(),
+  });
+  const allUsers = await db.listUsers();
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+  const serialized = await serializeGroupForUser(group, userMap);
+  for (const m of members) {
+    sendToUsername(m, { type: 'GROUPS_UPDATE', group: serialized });
+    if (m !== req.user.username) {
+      pushNotification({
+        recipient: m,
+        type: 'friend_accept',
+        actor: req.user.username,
+        actorName: req.user.name || req.user.username,
+        message: `${req.user.name || req.user.username} added you to group "${cleanName}"`,
+      });
+    }
+  }
+  res.status(201).json({ ok: true, group: serialized });
+});
+
+app.get('/api/groups/:id/messages', requireAuth, async (req, res) => {
+  const group = await db.getGroupById(req.params.id);
+  if (!group) return res.status(404).json({ error: 'Group not found.' });
+  if (!(group.members || []).includes(req.user.username)) {
+    return res.status(403).json({ error: 'You are not a member of this group.' });
+  }
+  const messages = await db.getGroupMessages(group.id, 150);
+  res.json({ messages });
+});
+
+app.post('/api/groups/:id/members', requireAuth, async (req, res) => {
+  const group = await db.getGroupById(req.params.id);
+  if (!group) return res.status(404).json({ error: 'Group not found.' });
+  if (!(group.members || []).includes(req.user.username)) {
+    return res.status(403).json({ error: 'Only group members can add friends.' });
+  }
+  const target = String(req.body?.username || '').trim();
+  if (!target || !(req.user.friends || []).includes(target)) {
+    return res.status(400).json({ error: 'You can only add your own friends.' });
+  }
+  const members = [...new Set([...(group.members || []), target])];
+  const updated = await db.updateGroup(group.id, { members });
+  const allUsers = await db.listUsers();
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+  const serialized = await serializeGroupForUser(updated, userMap);
+  for (const m of members) sendToUsername(m, { type: 'GROUPS_UPDATE', group: serialized });
+  res.json({ ok: true, group: serialized });
+});
+
+app.post('/api/groups/:id/leave', requireAuth, async (req, res) => {
+  const group = await db.getGroupById(req.params.id);
+  if (!group) return res.status(404).json({ error: 'Group not found.' });
+  const nextMembers = (group.members || []).filter((u) => u !== req.user.username);
+  if (nextMembers.length === 0) {
+    await db.deleteGroup(group.id);
+  } else {
+    await db.updateGroup(group.id, { members: nextMembers });
+    for (const m of nextMembers) sendToUsername(m, { type: 'GROUPS_UPDATE', groupId: group.id });
+  }
+  sendToUsername(req.user.username, { type: 'GROUPS_UPDATE', groupId: group.id });
+  res.json({ ok: true });
 });
 
 app.get('/api/users/:username/key', requireAuth, async (req, res) => {
@@ -2938,8 +3267,19 @@ wss.on('connection', (ws) => {
       case 'JOIN': {
         if (!client.username) return;
         const roomName = (data.room || 'general').trim();
-        const roomsList = await db.ensureRoom(roomName, Boolean(data.isPrivate), client.username);
-        broadcastToAll({ type: 'ROOMS_UPDATE', rooms: roomsList });
+        let existingRoom = await db.getRoom(roomName);
+        if (existingRoom && existingRoom.isPrivate && !isRoomAccessibleBy(existingRoom, client.username, client.role)) {
+          sendTo(ws, {
+            type: 'ERROR',
+            error: `Room #${roomName} is private. Enter its Join Code and wait for admin approval.`,
+          });
+          return;
+        }
+        if (!existingRoom) {
+          const code = Boolean(data.isPrivate) ? generateRoomJoinCode() : null;
+          await db.ensureRoom(roomName, Boolean(data.isPrivate), client.username, code);
+          await broadcastRoomsSync();
+        }
 
         if (client.room) leaveRoom(ws);
 
@@ -2957,12 +3297,38 @@ wss.on('connection', (ws) => {
           sender: 'System',
           system: true,
           room: roomName,
-          text: `${client.username} joined the room ✨`,
+          text: `${client.username} joined the room`,
           timestamp: Date.now(),
           id: `sys-${Date.now()}-${Math.random()}`,
         });
 
         broadcastUserList(roomName);
+        break;
+      }
+
+      case 'GROUP_MESSAGE': {
+        const c = clients.get(ws);
+        if (!c || !c.username || !data.groupId) return;
+        const group = await db.getGroupById(String(data.groupId));
+        if (!group || !(group.members || []).includes(c.username)) return;
+        const text = String(data.text || '').trim().slice(0, 4000);
+        if (!text && !data.file) return;
+        const filtered = text ? await db.filterProfanityAsync(text) : { text: '', filtered: false };
+        const msg = await db.pushGroupMessage({
+          id: data.id || `gmsg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          groupId: group.id,
+          sender: c.username,
+          text: filtered.text,
+          file: data.file || null,
+          fileName: data.fileName || null,
+          fileType: data.fileType || null,
+          fileSize: data.fileSize || null,
+          isVoice: Boolean(data.isVoice),
+          timestamp: Date.now(),
+        });
+        for (const member of group.members || []) {
+          sendToUsername(member, { type: 'GROUP_MESSAGE', groupId: group.id, message: msg });
+        }
         break;
       }
 

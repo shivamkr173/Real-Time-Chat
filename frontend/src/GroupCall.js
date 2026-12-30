@@ -1035,7 +1035,10 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     if (camTrack && camTrack.readyState === 'live') {
       camTrack.enabled = !camOffRef.current;
       for (const [, conn] of pcsRef.current.entries()) {
-        const sender = conn.getSenders().find((s) => s.track?.kind === 'video');
+        const videoTransceiver = conn.getTransceivers?.().find(
+          (tr) => tr.receiver?.track?.kind === 'video' || tr.sender?.track?.kind === 'video'
+        );
+        const sender = videoTransceiver?.sender || conn.getSenders().find((s) => s.track?.kind === 'video');
         if (sender) {
           try { await sender.replaceTrack(camTrack); } catch {}
         }
@@ -1056,15 +1059,28 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       await stopScreenShare();
       return;
     }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-      notify('Is browser/device par screen share supported nahi hai.');
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      notify('Mobile browsers (Samsung Internet / Chrome / Safari) screen share block karte hain — screen share laptop/desktop browser par use karein.');
       return;
     }
     try {
-      const displayStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 15, max: 30 } },
-        audio: false,
-      });
+      let displayStream = null;
+      try {
+        displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 15, max: 30 } },
+          audio: false,
+        });
+      } catch (firstErr) {
+        // If user cancelled the picker, don't retry
+        if (firstErr?.name === 'NotAllowedError' || firstErr?.name === 'AbortError') {
+          throw firstErr;
+        }
+        // Fallback to plain video: true for browsers rejecting frameRate constraints
+        displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: false,
+        });
+      }
       const screenTrack = displayStream.getVideoTracks()[0];
       if (!screenTrack) return;
 
@@ -1076,12 +1092,26 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       setIsScreenSharing(true);
 
       // Replace video track across ALL peers in the call (1-on-1 & group!)
-      for (const [, conn] of pcsRef.current.entries()) {
-        const sender = conn.getSenders().find((s) => s.track?.kind === 'video');
+      for (const [peer, conn] of pcsRef.current.entries()) {
+        const videoTransceiver = conn.getTransceivers?.().find(
+          (tr) => tr.receiver?.track?.kind === 'video' || tr.sender?.track?.kind === 'video'
+        );
+        const sender = videoTransceiver?.sender || conn.getSenders().find((s) => s.track?.kind === 'video');
         if (sender) {
           await sender.replaceTrack(screenTrack);
         } else {
           conn.addTrack(screenTrack, displayStream);
+          try {
+            const offer = await conn.createOffer();
+            await conn.setLocalDescription(offer);
+            socket.send({
+              type: 'CALL_OFFER',
+              callId: callIdRef.current,
+              target: peer,
+              offer: conn.localDescription.toJSON(),
+              callType: callTypeRef.current,
+            });
+          } catch {}
         }
       }
 
@@ -1097,7 +1127,9 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       sendMediaState(mutedRef.current, false, true);
       notify('🖥️ Screen share started');
     } catch (err) {
-      if (err?.name !== 'NotAllowedError' && err?.name !== 'AbortError') {
+      if (err?.name === 'NotSupportedError') {
+        notify('Is mobile browser par screen share supported nahi hai — laptop/PC Chrome/Edge se share karein.');
+      } else if (err?.name !== 'NotAllowedError' && err?.name !== 'AbortError') {
         notify('Screen share failed: ' + (err.message || 'Unknown error'));
       }
     }

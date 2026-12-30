@@ -1234,7 +1234,7 @@
   border-radius: 12px;
   font-size: 13px;
   font-weight: 500;
-  z-index: 80;
+  z-index: 500;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
   animation: toastIn 0.2s ease-out;
 }

@@ -392,7 +392,7 @@ export function CallsHistoryTab({
       {friends.length === 0 ? (
         <div className="calls-empty-friends">
           <p className="sidebar-empty" style={{ padding: '6px 10px' }}>
-            Call karne ke liye pehle friends add karein.
+            Add friends first to start a voice or video call.
           </p>
           {onOpenAddFriend && (
             <button className="calls-add-cta" onClick={onOpenAddFriend}>
@@ -459,7 +459,7 @@ export function CallsHistoryTab({
           <button
             className="mini-clear-btn"
             onClick={() => {
-              if (window.confirm('Sirf Call History clear hogi — aapke Friends ke chat messages bilkul safe rahenge. Continue?')) {
+              if (window.confirm('Only your call history will be cleared — your chat messages with friends will remain safe. Continue?')) {
                 onClearAll();
               }
             }}
@@ -473,7 +473,7 @@ export function CallsHistoryTab({
       {calls.length === 0 && (
         <p className="sidebar-empty" style={{ paddingTop: 6 }}>
           No recent calls.<br />
-          <span style={{ fontSize: 11, opacity: 0.75 }}>Call history alag rehti hai — chats hamesha safe rahengi.</span>
+          <span style={{ fontSize: 11, opacity: 0.75 }}>Call history is stored separately — your chats always remain safe.</span>
         </p>
       )}
 

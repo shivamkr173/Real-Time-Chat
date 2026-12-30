@@ -224,7 +224,7 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
           </button>
           <div className="admin-title-wrap">
             <span className="admin-badge">ADMIN PANEL</span>
-            <h1>KRCC Control Center</h1>
+            <h1>KRCC Control Centre</h1>
           </div>
         </div>
         <div className="admin-header-right">

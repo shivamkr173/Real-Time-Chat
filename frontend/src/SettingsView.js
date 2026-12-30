@@ -438,7 +438,7 @@ export default function SettingsView({
               <SettingsRow icon={IcoLaptop} label="Active sessions" value={sessions.length || ''} onClick={() => setSection('sessions')} />
               <SettingsRow icon={IcoBell} label="Email alerts" onClick={() => setSection('emailAlerts')} />
               {currentUser?.role === 'admin' && (
-                <SettingsRow icon={IcoShield} label="Admin Control Center" onClick={onOpenAdmin} />
+                <SettingsRow icon={IcoShield} label="Admin Control Centre" onClick={onOpenAdmin} />
               )}
               <SettingsRow icon={IcoLogOut} label="Log out" danger onClick={onLogout} />
             </div>
@@ -937,7 +937,7 @@ export default function SettingsView({
           <div className="pp-tab-body pp-card">
             <form className="modal-form" onSubmit={handleChangePassword}>
               <p style={{ fontSize: 12, color: '#949eb0' }}>
-                Password change hone par aapke Gmail (<strong>{currentUser.email || ''}</strong>) par security alert + reset link jayega aur baaki devices logout ho jayenge.
+                When you change your password, a security alert with a reset link will be sent to your email (<strong>{currentUser.email || ''}</strong>), and all other devices will be signed out.
               </p>
               <label className="field-label">Current Password</label>
               <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={curPass} onChange={(e) => setCurPass(e.target.value)} placeholder="Current password" />

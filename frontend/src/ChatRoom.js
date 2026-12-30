@@ -12,6 +12,8 @@ import CapsulesPanel from './CapsulesPanel';
 import FriendsListModal from './FriendsListModal';
 import CreateGroupModal from './GroupChatModal';
 import GroupChatView from './GroupChatView';
+import ChatThemeModal, { loadChatThemePrefs, getChatBackgroundStyle } from './ChatThemeModal';
+import ViewOnceModal from './ViewOnceModal';
 import {
   IcoLock,
   IcoUsers,
@@ -147,6 +149,11 @@ function isLikelyImage(fileType, fileName) {
   return /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(fileName || '');
 }
 
+function isLikelyVideo(fileType, fileName) {
+  if (fileType && fileType.startsWith('video/')) return true;
+  return /\.(mp4|mov|webm|m4v|mkv|ogv)$/i.test(fileName || '');
+}
+
 // Compress mobile camera photos (often 4-12 MB) to ~120-250 KB JPEG so E2EE WebSocket + Atlas never drop/timeout
 function compressImageToDataUrl(file, maxDim = 1280, quality = 0.78) {
   return new Promise((resolve, reject) => {
@@ -199,6 +206,7 @@ function Message({
   showAvatar,
   myUsername,
   onPreviewImage,
+  onOpenViewOnce,
   onOpenMenu,
   onJumpToMsg,
   selectMode,
@@ -228,6 +236,21 @@ function Message({
   const isRead = isOwn && (msg.readBy || []).some((u) => u !== myUsername);
   const isImage = !isDeleted && isLikelyImage(msg.fileType, msg.fileName);
   const isAudio = !isDeleted && (msg.isVoice || msg.fileType?.startsWith('audio/'));
+  const isVideo = !isDeleted && !isAudio && isLikelyVideo(msg.fileType, msg.fileName);
+  const isViewOnce = !isDeleted && Boolean(msg.viewOnce);
+  const viewedList = Array.isArray(msg.viewedBy) ? msg.viewedBy : [];
+  const viewedByMe = !isOwn && viewedList.includes(myUsername);
+  const openedByOther = isOwn && viewedList.some((u) => u !== myUsername);
+  const voKind = isAudio ? 'voice' : isImage ? 'photo' : isVideo ? 'video' : msg.file ? 'file' : 'message';
+  const voLabel = voKind === 'voice'
+    ? 'Voice note'
+    : voKind === 'photo'
+      ? 'Photo'
+      : voKind === 'video'
+        ? 'Video'
+        : voKind === 'file'
+          ? 'File'
+          : 'Message';
 
   const openMenuAt = (x, y) => {
     if (selectMode) return;
@@ -319,6 +342,44 @@ function Message({
 
           {isDeleted ? (
             <span className="msg-deleted-text"><span className="icon-chip"><IcoX size={12} /> This message was deleted</span></span>
+          ) : isViewOnce ? (
+            <button
+              type="button"
+              className={`vo-pill ${(viewedByMe || openedByOther) ? 'opened' : ''} ${isOwn ? 'own' : 'other'}`}
+              disabled={viewedByMe || (isOwn && openedByOther) || selectMode}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (selectMode || viewedByMe) return;
+                if (isOwn) return;
+                onOpenViewOnce?.({
+                  msg,
+                  sender: msg.sender,
+                  kind: voKind,
+                  text: msg.text || '',
+                  dataUrl: msg.file || null,
+                  fileName: msg.fileName || null,
+                  fileType: msg.fileType || null,
+                });
+              }}
+            >
+              <span className={`vo-pill-ring ${(viewedByMe || openedByOther) ? 'opened' : ''}`}>1</span>
+              <span className="vo-pill-meta">
+                <span className="vo-pill-title">
+                  {viewedByMe
+                    ? 'Opened'
+                    : isOwn
+                      ? (openedByOther ? 'Opened' : `${voLabel} · View once`)
+                      : `${voLabel} · Tap to view`}
+                </span>
+                <span className="vo-pill-sub">
+                  {viewedByMe
+                    ? `View once ${voLabel.toLowerCase()} expired`
+                    : isOwn
+                      ? (openedByOther ? 'Recipient viewed this item' : 'Sent as view once')
+                      : 'Disappears permanently after viewing'}
+                </span>
+              </span>
+            </button>
           ) : (
             <>
               {isAudio && msg.file && (
@@ -360,7 +421,16 @@ function Message({
                   </div>
                 </div>
               )}
-              {msg.file && !isImage && !isAudio && (
+              {isVideo && msg.file && (
+                <video
+                  className="msg-video"
+                  src={msg.file}
+                  controls
+                  playsInline
+                  preload="metadata"
+                />
+              )}
+              {msg.file && !isImage && !isAudio && !isVideo && (
                 <a className="msg-file" href={msg.file} download={msg.fileName} target="_blank" rel="noreferrer">
                   <div className="msg-file-icon"><IcoFile size={18} /></div>
                   <div className="msg-file-info">
@@ -561,6 +631,10 @@ export default function ChatRoom({
   }, []);
 
   const [previewImage, setPreviewImage] = useState(null); // { src, name }
+  const [chatThemePrefs, setChatThemePrefs] = useState(() => loadChatThemePrefs());
+  const [showThemeModal, setShowThemeModal] = useState(false);
+  const [viewOnceMode, setViewOnceMode] = useState(false);
+  const [viewOnceItem, setViewOnceItem] = useState(null);
   const [ctxMenu, setCtxMenu] = useState(null);           // { msg, x, y }
   const [infoMsg, setInfoMsg] = useState(null);
   const [forwardMsgs, setForwardMsgs] = useState([]);
@@ -578,7 +652,9 @@ export default function ChatRoom({
     isMuted, isCamOff, facingMode, callTimer,
     minimized, setMinimized, showAddModal, setShowAddModal,
     startCall, addParticipant, acceptCall, rejectCall, endCall, toggleMute, toggleCam, switchCamera,
-    isScreenSharing, toggleScreenShare, ringBlocked, enableRingSound,
+    isScreenSharing, toggleScreenShare,
+    videoUpgradeRequest, videoUpgradePending, requestVideoUpgrade, acceptVideoUpgrade, declineVideoUpgrade,
+    ringBlocked, enableRingSound,
   } = useGroupWebRTC(room, username, showToast, token);
 
   // Helper to decrypt a DM payload
@@ -976,11 +1052,43 @@ export default function ChatRoom({
     try {
       await apiFetch('/api/calls', { method: 'DELETE', token });
       setCallLogs([]);
-      showToast('Call history cleared — chats safe hain');
+      showToast('Call history cleared — your chats remain safe');
     } catch (err) {
       showToast(err.message);
     }
   };
+
+  const closeViewOnceItem = useCallback(async () => {
+    const active = viewOnceItem;
+    setViewOnceItem(null);
+    const msg = active?.msg;
+    if (!msg?.id || msg.sender === username) return;
+    const { scope, target } = activeChatRef.current.type === 'dm'
+      ? { scope: 'dm', target: activeChatRef.current.peer }
+      : { scope: 'room', target: room };
+    // Optimistically mark viewed locally so it cannot be reopened even before the network response
+    const markLocal = (m) => {
+      if (m.id !== msg.id) return m;
+      const cur = Array.isArray(m.viewedBy) ? m.viewedBy : [];
+      if (cur.includes(username)) return m;
+      return { ...m, viewedBy: [...cur, username] };
+    };
+    if (scope === 'dm') {
+      setDmMessages((prev) => ({
+        ...prev,
+        [target]: (prev[target] || []).map(markLocal),
+      }));
+    } else {
+      setRoomMessages((prev) => prev.map(markLocal));
+    }
+    try {
+      await apiFetch('/api/messages/action', {
+        method: 'POST',
+        token,
+        body: { scope, target, msgId: msg.id, action: 'view_once' },
+      });
+    } catch {}
+  }, [room, token, username, viewOnceItem]);
 
   const deleteOneCallLog = async (callId) => {
     try {
@@ -1402,6 +1510,7 @@ export default function ChatRoom({
     }
 
     const replyPayload = replyTo ? { ...replyTo } : null;
+    const isVo = Boolean(viewOnceMode);
 
     if (activeChat.type === 'dm') {
       const peer = activeChat.peer;
@@ -1423,6 +1532,8 @@ export default function ChatRoom({
         ciphertext: enc.ciphertext,
         iv: enc.iv,
         replyTo: replyPayload,
+        viewOnce: isVo,
+        viewedBy: [],
         timestamp: now,
       };
       setDmMessages((prev) => ({ ...prev, [peer]: [...(prev[peer] || []), localMsg] }));
@@ -1434,6 +1545,7 @@ export default function ChatRoom({
         ciphertext: enc.ciphertext,
         iv: enc.iv,
         replyTo: replyPayload,
+        viewOnce: isVo,
         senderPubKey: keyBundle.publicKeyJwk,
         recipientPubKey: peerPubKey,
       });
@@ -1442,16 +1554,17 @@ export default function ChatRoom({
       if (!activeRoomKey) return alert('Enter the room passphrase first to send encrypted messages.');
       const enc = await encryptText(activeRoomKey, text);
       const msgId = `own-${Date.now()}`;
-      setRoomMessages((p) => [...p, { id: msgId, sender: username, text, encrypted: true, ciphertext: enc.ciphertext, iv: enc.iv, replyTo: replyPayload, timestamp: Date.now() }]);
-      socket.send({ type: 'MESSAGE', id: msgId, room, encrypted: true, ciphertext: enc.ciphertext, iv: enc.iv, replyTo: replyPayload });
+      setRoomMessages((p) => [...p, { id: msgId, sender: username, text, encrypted: true, ciphertext: enc.ciphertext, iv: enc.iv, replyTo: replyPayload, viewOnce: isVo, viewedBy: [], timestamp: Date.now() }]);
+      socket.send({ type: 'MESSAGE', id: msgId, room, encrypted: true, ciphertext: enc.ciphertext, iv: enc.iv, replyTo: replyPayload, viewOnce: isVo });
       socket.send({ type: 'TYPING', isTyping: false });
     } else {
       const msgId = `own-${Date.now()}`;
-      setRoomMessages((p) => [...p, { id: msgId, sender: username, text, replyTo: replyPayload, timestamp: Date.now() }]);
-      socket.send({ type: 'MESSAGE', id: msgId, text, room, replyTo: replyPayload });
+      setRoomMessages((p) => [...p, { id: msgId, sender: username, text, replyTo: replyPayload, viewOnce: isVo, viewedBy: [], timestamp: Date.now() }]);
+      socket.send({ type: 'MESSAGE', id: msgId, text, room, replyTo: replyPayload, viewOnce: isVo });
       socket.send({ type: 'TYPING', isTyping: false });
     }
 
+    if (isVo) setViewOnceMode(false);
     setReplyTo(null);
     setInput('');
     setShowEmoji(false);
@@ -1482,6 +1595,7 @@ export default function ChatRoom({
   };
 
   const sendFileOrVoicePayload = async (dataUrl, fileName, fileType, fileSize, isVoice) => {
+    const isVo = Boolean(viewOnceMode);
     if (activeChat.type === 'dm') {
       const peer = activeChat.peer;
       let peerPubKey = friends.find((f) => f.username === peer)?.publicKey;
@@ -1497,6 +1611,7 @@ export default function ChatRoom({
       const localMsg = {
         id: msgId, sender: username, recipient: peer, text: '',
         file: dataUrl, fileName, fileType, fileSize, isVoice,
+        viewOnce: isVo, viewedBy: [],
         encrypted: true, ciphertext: encFile.ciphertext, iv: encFile.iv, timestamp: now,
       };
       setDmMessages((prev) => ({ ...prev, [peer]: [...(prev[peer] || []), localMsg] }));
@@ -1511,20 +1626,22 @@ export default function ChatRoom({
       socket.send({
         type: 'PRIVATE_MESSAGE', id: msgId, recipient: peer,
         fileCiphertext: encFile.ciphertext, fileIv: encFile.iv,
-        fileName, fileType, fileSize, isVoice,
+        fileName, fileType, fileSize, isVoice, viewOnce: isVo,
         senderPubKey: keyBundle.publicKeyJwk, recipientPubKey: peerPubKey,
       });
     } else if (isPrivateRoom) {
       if (!activeRoomKey) return alert('Unlock private room first.');
       const encFile = await encryptText(activeRoomKey, dataUrl);
       const msgId = `own-${Date.now()}`;
-      setRoomMessages((p) => [...p, { id: msgId, sender: username, text: '', file: dataUrl, fileName, fileType, fileSize, isVoice, encrypted: true, timestamp: Date.now() }]);
-      socket.send({ type: 'MESSAGE', id: msgId, room, encrypted: true, fileCiphertext: encFile.ciphertext, fileIv: encFile.iv, fileName, fileType, fileSize, isVoice });
+      setRoomMessages((p) => [...p, { id: msgId, sender: username, text: '', file: dataUrl, fileName, fileType, fileSize, isVoice, viewOnce: isVo, viewedBy: [], encrypted: true, timestamp: Date.now() }]);
+      socket.send({ type: 'MESSAGE', id: msgId, room, encrypted: true, fileCiphertext: encFile.ciphertext, fileIv: encFile.iv, fileName, fileType, fileSize, isVoice, viewOnce: isVo });
     } else {
-      const msg = { sender: username, text: '', timestamp: Date.now(), id: `own-${Date.now()}`, file: dataUrl, fileName, fileType, fileSize, isVoice };
+      const msgId = `own-${Date.now()}`;
+      const msg = { sender: username, text: '', timestamp: Date.now(), id: msgId, file: dataUrl, fileName, fileType, fileSize, isVoice, viewOnce: isVo, viewedBy: [] };
       setRoomMessages((p) => [...p, msg]);
-      socket.send({ type: 'MESSAGE', file: dataUrl, fileName, fileType, fileSize, isVoice, room });
+      socket.send({ type: 'MESSAGE', id: msgId, file: dataUrl, fileName, fileType, fileSize, isVoice, viewOnce: isVo, room });
     }
+    if (isVo) setViewOnceMode(false);
   };
 
   const handleFileChange = async (e) => {
@@ -1786,7 +1903,7 @@ export default function ChatRoom({
   const callFriendOnly = (callType) => {
     if (activeChat.type === 'dm') {
       if (!friendNamesSet.has(activeChat.peer)) {
-        return showToast('Audio/Video call sirf friends ke saath allowed hai! Pehle friend banayein.');
+        return showToast('Audio and video calls are only available with friends. Please add them as a friend first.');
       }
       if (callState.status !== 'idle' && callState.callId) {
         return addParticipant(activeChat.peer);
@@ -1797,7 +1914,7 @@ export default function ChatRoom({
       return setShowAddModal(true);
     }
     if (!roomFriends.length) {
-      return showToast('Audio/Video call sirf friends ke saath allowed hai! Room me abhi koi friend nahi hai.');
+      return showToast('Audio and video calls are only available with friends. None of your friends are currently in this room.');
     }
     startCall(roomFriends[0], callType);
   };
@@ -1907,10 +2024,31 @@ export default function ChatRoom({
         onSwitchCamera={switchCamera}
         isScreenSharing={isScreenSharing}
         onToggleScreenShare={toggleScreenShare}
+        videoUpgradeRequest={videoUpgradeRequest}
+        videoUpgradePending={videoUpgradePending}
+        onRequestVideoUpgrade={requestVideoUpgrade}
+        onAcceptVideoUpgrade={acceptVideoUpgrade}
+        onDeclineVideoUpgrade={declineVideoUpgrade}
         onAddParticipant={addParticipant}
         ringBlocked={ringBlocked}
         onEnableRingSound={enableRingSound}
       />
+
+      {showThemeModal && (
+        <ChatThemeModal
+          prefs={chatThemePrefs}
+          onSave={setChatThemePrefs}
+          onClose={() => setShowThemeModal(false)}
+          showToast={showToast}
+        />
+      )}
+
+      {viewOnceItem && (
+        <ViewOnceModal
+          item={viewOnceItem}
+          onClose={closeViewOnceItem}
+        />
+      )}
 
       {ctxMenu && (
         <MessageContextMenu
@@ -2390,6 +2528,13 @@ export default function ChatRoom({
                   >
                     <IcoSearch size={13} /> Filter
                   </button>
+                  <button
+                    className={`hdr-filter-btn hdr-desktop-only icon-chip ${showThemeModal ? 'active' : ''}`}
+                    onClick={() => setShowThemeModal(true)}
+                    title="Chat Theme & Wallpaper"
+                  >
+                    <IcoImage size={13} /> Theme
+                  </button>
                   {activeChat.type === 'room' && (
                     <span className="online-badge hdr-desktop-only"><span className="online-dot" />{roomUsers.length}</span>
                   )}
@@ -2430,6 +2575,12 @@ export default function ChatRoom({
                           onClick={() => { setShowMoreMenu(false); setShowFilterBar((v) => !v); }}
                         >
                           <IcoSearch size={14} /> Search &amp; Filter
+                        </button>
+                        <button
+                          className="hdr-more-item icon-chip"
+                          onClick={() => { setShowMoreMenu(false); setShowThemeModal(true); }}
+                        >
+                          <IcoImage size={14} /> Chat Theme &amp; Wallpaper
                         </button>
                         <button
                           className="hdr-more-item icon-chip"
@@ -2956,6 +3107,7 @@ export default function ChatRoom({
               <main
                 ref={messagesScrollRef}
                 className={`chat-messages ${!inConversation ? 'hide-on-mobile' : ''}`}
+                style={getChatBackgroundStyle(chatThemePrefs)}
                 onScroll={handleMessagesScroll}
               >
                 {isPrivateRoom && !activeRoomKey && activeChat.type === 'room' && (
@@ -3024,6 +3176,7 @@ export default function ChatRoom({
                         showAvatar={showAvatar}
                         myUsername={username}
                         onPreviewImage={setPreviewImage}
+                        onOpenViewOnce={setViewOnceItem}
                         onOpenMenu={(m, x, y) => setCtxMenu({ msg: m, x, y })}
                         onJumpToMsg={jumpToMessage}
                         selectMode={selectMode}
@@ -3143,14 +3296,23 @@ export default function ChatRoom({
                   <button className="rec-send icon-chip" onClick={stopRecording}><IcoCheck size={12} /> Send</button>
                 </div>
               )}
+              {viewOnceMode && (
+                <div className="vo-compose-hint">
+                  <span className="vo-compose-badge">1</span>
+                  <span>View once enabled — your next message, photo, video, or voice note can only be opened once.</span>
+                  <button type="button" className="pinned-bar-close" onClick={() => setViewOnceMode(false)} aria-label="Turn off view once">
+                    <IcoX size={13} />
+                  </button>
+                </div>
+              )}
               <div className="input-row">
                 <div className="input-tools-left">
                   <button className={`tool-btn ${showEmoji ? 'active' : ''}`} onClick={() => setShowEmoji((v) => !v)} title="Emoji">
                     <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
                   </button>
-                  <button className="tool-btn" onClick={() => fileInputRef.current?.click()} title="Attach file">
+                  <button className="tool-btn" onClick={() => fileInputRef.current?.click()} title="Attach photo, video, or file">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-                    <input ref={fileInputRef} type="file" accept="*/*" style={{ display: 'none' }} onChange={handleFileChange} />
+                    <input ref={fileInputRef} type="file" accept="image/*,video/*,*/*" style={{ display: 'none' }} onChange={handleFileChange} />
                   </button>
                   <button
                     className={`tool-btn mic-btn ${isRecording ? 'recording' : ''}`}
@@ -3159,6 +3321,22 @@ export default function ChatRoom({
                     title="Hold to record voice message"
                   >
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                  </button>
+                  <button
+                    type="button"
+                    className={`tool-btn vo-toggle-btn ${viewOnceMode ? 'active' : ''}`}
+                    onClick={() => {
+                      setViewOnceMode((prev) => {
+                        const next = !prev;
+                        showToast(next ? 'View once turned on for your next send' : 'View once turned off');
+                        return next;
+                      });
+                    }}
+                    title={viewOnceMode ? 'View once enabled (tap to disable)' : 'Send as view once'}
+                    aria-pressed={viewOnceMode}
+                    aria-label="Toggle view once"
+                  >
+                    <span className="vo-toggle-circle">1</span>
                   </button>
                 </div>
                 <div className="input-wrap">

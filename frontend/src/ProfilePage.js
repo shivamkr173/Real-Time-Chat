@@ -532,7 +532,7 @@ export default function ProfilePage({
         {currentUser.role === 'admin' && (
           <div style={{ marginTop: 18, display: 'flex', justifyContent: 'center' }}>
             <button type="button" className="btn-sm cyan icon-chip" onClick={onOpenAdmin}>
-              <IcoShield size={13} /> Open Admin Control Center
+              <IcoShield size={13} /> Open Admin Control Centre
             </button>
           </div>
         )}

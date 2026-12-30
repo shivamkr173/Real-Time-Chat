@@ -523,7 +523,7 @@ async function requireAuth(req, res, next) {
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
   const decoded = store.verifyToken(token);
   if (!decoded || !decoded.username) {
-    return res.status(401).json({ error: 'Unauthorized: please log in.' });
+    return res.status(401).json({ error: 'Unauthorised: please log in.' });
   }
   if (decoded.sid) {
     const sess = await db.getSession(decoded.sid);
@@ -2287,6 +2287,18 @@ app.post('/api/messages/action', requireAuth, async (req, res) => {
     return res.json({ ok: true, message: updated });
   }
 
+  if (action === 'view_once') {
+    if (!existing.viewOnce) {
+      return res.status(400).json({ error: 'This message is not a view-once item.' });
+    }
+    if (existing.sender === me) {
+      return res.json({ ok: true, message: existing });
+    }
+    const updated = await db.updateMessageArrayField(scope, key, msgId, 'viewedBy', me, true);
+    emitUpdate(updated);
+    return res.json({ ok: true, message: updated });
+  }
+
   if (action === 'pin' || action === 'unpin') {
     const isPin = action === 'pin';
     const updated = await db.updateMessage(scope, key, msgId, {
@@ -3363,6 +3375,8 @@ wss.on('connection', (ws) => {
           fileType: data.fileType || null,
           fileSize: data.fileSize || null,
           isVoice: Boolean(data.isVoice),
+          viewOnce: Boolean(data.viewOnce),
+          viewedBy: [],
           replyTo: data.replyTo || null,
           forwarded: Boolean(data.forwarded),
           filtered: wasFiltered,
@@ -3414,6 +3428,8 @@ wss.on('connection', (ws) => {
           fileType: data.fileType || null,
           fileSize: data.fileSize || null,
           isVoice: Boolean(data.isVoice),
+          viewOnce: Boolean(data.viewOnce),
+          viewedBy: [],
           replyTo: data.replyTo || null,
           forwarded: Boolean(data.forwarded),
           timestamp: Date.now(),
@@ -3599,7 +3615,7 @@ wss.on('connection', (ws) => {
             type: 'CALL_ERROR',
             callId: data.callId || null,
             fatal: !data.callId,
-            message: 'Audio/Video call sirf friends ko add kar sakte ho! Pehle friend banayein.',
+            message: 'You can only add friends to an audio or video call. Please add them as a friend first.',
           });
           return;
         }
@@ -3609,7 +3625,7 @@ wss.on('connection', (ws) => {
             type: 'CALL_ERROR',
             callId: data.callId || null,
             fatal: !data.callId,
-            message: `${target} abhi offline hai.`,
+            message: `${target} is currently offline.`,
           });
           return;
         }
@@ -3620,7 +3636,7 @@ wss.on('connection', (ws) => {
             type: 'CALL_ERROR',
             callId: data.callId || null,
             fatal: !data.callId,
-            message: `${target} abhi dusri call par busy hai.`,
+            message: `${target} is currently busy on another call.`,
           });
           return;
         }
@@ -3668,7 +3684,7 @@ wss.on('connection', (ws) => {
             type: 'CALL_ERROR',
             callId: call.id,
             fatal: false,
-            message: `${target} pehle se call mein hai.`,
+            message: `${target} is already in this call.`,
           });
           return;
         }
@@ -3689,7 +3705,7 @@ wss.on('connection', (ws) => {
             type: 'CALL_ERROR',
             callId: call.id,
             fatal: false,
-            message: `${target} ko pehle se ring ja rahi hai.`,
+            message: `${target} is already being rung.`,
           });
           return;
         }
@@ -3907,6 +3923,67 @@ wss.on('connection', (ws) => {
           camOff: Boolean(data.camOff),
           screenSharing: Boolean(data.screenSharing),
         }, c.username);
+        break;
+      }
+
+      case 'CALL_VIDEO_UPGRADE_REQUEST': {
+        const c = clients.get(ws);
+        if (!c || !c.username) return;
+        const callId = data.callId || userActiveCall.get(c.username);
+        const call = callId ? activeCalls.get(callId) : null;
+        if (!call || !call.participants.has(c.username)) return;
+        if (call.callType === 'video') {
+          sendTo(ws, { type: 'CALL_VIDEO_UPGRADE_ACCEPTED', callId: call.id, from: c.username, requester: c.username });
+          return;
+        }
+        call.videoUpgradeFrom = c.username;
+        call.videoUpgradeAt = Date.now();
+        broadcastToCall(call, {
+          type: 'CALL_VIDEO_UPGRADE_REQUEST',
+          callId: call.id,
+          from: c.username,
+        }, c.username);
+        break;
+      }
+
+      case 'CALL_VIDEO_UPGRADE_ACCEPT': {
+        const c = clients.get(ws);
+        if (!c || !c.username) return;
+        const callId = data.callId || userActiveCall.get(c.username);
+        const call = callId ? activeCalls.get(callId) : null;
+        if (!call || !call.participants.has(c.username)) return;
+        const requester = data.target || call.videoUpgradeFrom || null;
+        call.callType = 'video';
+        call.videoUpgradeFrom = null;
+        call.videoUpgradeAt = null;
+        broadcastToCall(call, {
+          type: 'CALL_VIDEO_UPGRADE_ACCEPTED',
+          callId: call.id,
+          from: c.username,
+          requester,
+        });
+        break;
+      }
+
+      case 'CALL_VIDEO_UPGRADE_DECLINE': {
+        const c = clients.get(ws);
+        if (!c || !c.username) return;
+        const callId = data.callId || userActiveCall.get(c.username);
+        const call = callId ? activeCalls.get(callId) : null;
+        if (!call || !call.participants.has(c.username)) return;
+        const requester = data.target || call.videoUpgradeFrom || null;
+        call.videoUpgradeFrom = null;
+        call.videoUpgradeAt = null;
+        const payload = {
+          type: 'CALL_VIDEO_UPGRADE_DECLINED',
+          callId: call.id,
+          from: c.username,
+        };
+        if (requester && call.participants.has(requester)) {
+          sendToCallMember(call, requester, payload);
+        } else {
+          broadcastToCall(call, payload, c.username);
+        }
         break;
       }
 

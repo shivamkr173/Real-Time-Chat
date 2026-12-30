@@ -325,6 +325,8 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
   const [showAddModal, setShowAddModal] = useState(false);
   const [facingMode, setFacingMode] = useState('user');
   const [ringBlocked, setRingBlocked] = useState(false);
+  const [videoUpgradeRequest, setVideoUpgradeRequest] = useState(null); // { callId, from }
+  const [videoUpgradePending, setVideoUpgradePending] = useState(false);
   const origTitleRef = useRef(typeof document !== 'undefined' ? document.title : 'KRCC Chat');
   const browserNotifRef = useRef(null);
 
@@ -532,6 +534,8 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     setIsCamOff(false);
     setMinimized(false);
     setShowAddModal(false);
+    setVideoUpgradeRequest(null);
+    setVideoUpgradePending(false);
     setCallState({
       status: 'idle',
       callId: null,
@@ -646,7 +650,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         } else {
           setPeerStatus((prev) => ({ ...prev, [peer]: 'failed' }));
           if (!hasTurnRef.current) {
-            notify(`${peer} ke network se direct video connect nahi hua (mobile data pe TURN/Wi-Fi try karo).`);
+            notify(`Could not establish a direct video connection with ${peer}. Try Wi-Fi or a relay connection.`);
           }
         }
       }
@@ -705,7 +709,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     };
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       if (allowEmpty) {
-        notify('Is device par mic/camera available nahi hai — listen-only mode mein connect ho rahe hain.');
+        notify('Microphone and camera are unavailable on this device — joining in listen-only mode.');
         return { stream: new MediaStream(), actualType: 'audio', noMic: true };
       }
       throw new Error('Media devices unavailable');
@@ -715,7 +719,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         return { stream: await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false }), actualType: 'audio' };
       } catch (audErr) {
         if (allowEmpty) {
-          notify('Mic access nahi mila — listen-only mode mein connect ho rahe hain.');
+          notify('Microphone access was denied — joining in listen-only mode.');
           return { stream: new MediaStream(), actualType: 'audio', noMic: true };
         }
         throw audErr;
@@ -741,11 +745,11 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         // Fall back to audio-only so call still connects even if camera is busy/denied
         try {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
-          notify('Camera access nahi mila — audio mode mein connect ho rahe hain.');
+          notify('Camera access was denied — connecting in audio mode.');
           return { stream, actualType: 'audio' };
         } catch (micErr) {
           if (allowEmpty) {
-            notify('Mic/Camera access nahi mila — listen-only mode mein join ho rahe hain.');
+            notify('Microphone and camera access were denied — joining in listen-only mode.');
             return { stream: new MediaStream(), actualType: 'audio', noMic: true };
           }
           throw micErr;
@@ -921,7 +925,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
   const switchCamera = useCallback(async () => {
     if (!localStreamRef.current || callTypeRef.current !== 'video') return;
     if (screenSharingRef.current) {
-      notify('Pehle screen share band karo, phir camera switch karo.');
+      notify('Stop screen sharing first, then switch the camera.');
       return;
     }
     if (switchingCamRef.current) return;
@@ -1061,9 +1065,9 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         try {
           const recovered = await openCameraTrack(prevFacing, null);
           await applyVideoTrack(recovered, prevFacing);
-          notify('Is device par dusra camera switch nahi ho paya — purana camera wapas on kar diya.');
+          notify('Could not switch to the other camera on this device — restored the previous camera.');
         } catch {
-          notify('Camera busy hai — 1 sec baad camera off/on try karo.');
+          notify('Camera is busy — please turn the camera off and on again in a moment.');
         }
       }
     } finally {
@@ -1119,7 +1123,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       return;
     }
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
-      notify('Mobile browsers (Samsung Internet / Chrome / Safari) screen share block karte hain — screen share laptop/desktop browser par use karein.');
+      notify('Mobile browsers (Samsung Internet, Chrome, Safari) block screen sharing. Please share your screen from a desktop browser.');
       return;
     }
     const activeCallId = callIdRef.current;
@@ -1193,12 +1197,139 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       notify('Screen share started');
     } catch (err) {
       if (err?.name === 'NotSupportedError') {
-        notify('Is mobile browser par screen share supported nahi hai — laptop/PC Chrome/Edge se share karein.');
+        notify('Screen sharing is not supported on this mobile browser. Please share from a laptop or desktop browser.');
       } else if (err?.name !== 'NotAllowedError' && err?.name !== 'AbortError') {
         notify('Screen share failed: ' + (err.message || 'Unknown error'));
       }
     }
   }, [notify, sendMediaState, stopScreenShare]);
+
+  // Seamlessly upgrade an active voice call to video without disconnecting audio
+  const performVideoUpgrade = useCallback(async () => {
+    const activeCallId = callIdRef.current;
+    if (!activeCallId) return;
+    callTypeRef.current = 'video';
+    setVideoUpgradeRequest(null);
+    setVideoUpgradePending(false);
+    setCallState((prev) => ({ ...prev, type: 'video' }));
+
+    let videoTrack = null;
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      try {
+        const camStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facingModeRef.current || 'user' },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 20, max: 30 },
+          },
+          audio: false,
+        });
+        videoTrack = camStream.getVideoTracks()[0] || null;
+      } catch {
+        try {
+          const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          videoTrack = fallbackStream.getVideoTracks()[0] || null;
+        } catch {
+          videoTrack = null;
+        }
+      }
+    }
+
+    if (!callIdRef.current || callIdRef.current !== activeCallId) {
+      if (videoTrack) { try { videoTrack.stop(); } catch {} }
+      return;
+    }
+
+    if (!videoTrack) {
+      camOffRef.current = true;
+      setIsCamOff(true);
+      sendMediaState(mutedRef.current, true, false);
+      notify('Camera access was denied — staying on audio while viewing video.');
+      return;
+    }
+
+    if (!localStreamRef.current) {
+      localStreamRef.current = new MediaStream();
+    }
+    // Keep existing audio tracks completely untouched so voice never drops
+    localStreamRef.current.getVideoTracks().forEach((old) => {
+      try {
+        localStreamRef.current.removeTrack(old);
+        old.stop();
+      } catch {}
+    });
+    localStreamRef.current.addTrack(videoTrack);
+    camOffRef.current = false;
+    setIsCamOff(false);
+    setLocalVideoStream(new MediaStream(localStreamRef.current.getTracks()));
+    sendMediaState(mutedRef.current, false, false);
+
+    // Attach video track to every active peer connection and renegotiate cleanly
+    for (const [peer, conn] of pcsRef.current.entries()) {
+      try {
+        const videoTransceiver = conn.getTransceivers?.().find(
+          (tr) => tr.receiver?.track?.kind === 'video' || tr.sender?.track?.kind === 'video'
+        );
+        const sender = videoTransceiver?.sender || conn.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender && sender.track) {
+          await sender.replaceTrack(videoTrack);
+        } else if (sender) {
+          await sender.replaceTrack(videoTrack);
+          if (videoTransceiver && (videoTransceiver.direction === 'recvonly' || videoTransceiver.direction === 'inactive')) {
+            videoTransceiver.direction = 'sendrecv';
+          }
+        } else {
+          conn.addTrack(videoTrack, localStreamRef.current);
+        }
+        const offer = await conn.createOffer();
+        await conn.setLocalDescription(offer);
+        socket.send({
+          type: 'CALL_OFFER',
+          callId: activeCallId,
+          target: peer,
+          offer: conn.localDescription.toJSON(),
+          callType: 'video',
+        });
+      } catch {}
+    }
+    notify('Switched to video call');
+  }, [notify, sendMediaState]);
+
+  const requestVideoUpgrade = useCallback(() => {
+    const activeCallId = callIdRef.current;
+    if (!activeCallId || callTypeRef.current === 'video') return;
+    setVideoUpgradePending(true);
+    socket.send({
+      type: 'CALL_VIDEO_UPGRADE_REQUEST',
+      callId: activeCallId,
+    });
+    notify('Request sent to switch to a video call.');
+  }, [notify]);
+
+  const acceptVideoUpgrade = useCallback(() => {
+    const req = videoUpgradeRequest;
+    const activeCallId = req?.callId || callIdRef.current;
+    if (!activeCallId) return;
+    setVideoUpgradeRequest(null);
+    socket.send({
+      type: 'CALL_VIDEO_UPGRADE_ACCEPT',
+      callId: activeCallId,
+      target: req?.from || null,
+    });
+  }, [videoUpgradeRequest]);
+
+  const declineVideoUpgrade = useCallback(() => {
+    const req = videoUpgradeRequest;
+    const activeCallId = req?.callId || callIdRef.current;
+    setVideoUpgradeRequest(null);
+    if (!activeCallId) return;
+    socket.send({
+      type: 'CALL_VIDEO_UPGRADE_DECLINE',
+      callId: activeCallId,
+      target: req?.from || null,
+    });
+  }, [videoUpgradeRequest]);
 
   useEffect(() => {
     const offs = [
@@ -1376,6 +1507,26 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
         }));
       }),
 
+      socket.on('CALL_VIDEO_UPGRADE_REQUEST', (data) => {
+        if (!data.callId || (callIdRef.current && data.callId !== callIdRef.current)) return;
+        if (callTypeRef.current === 'video') return;
+        setVideoUpgradeRequest({ callId: data.callId, from: data.from });
+        notify(`${data.from} wants to switch this voice call to video.`);
+      }),
+
+      socket.on('CALL_VIDEO_UPGRADE_ACCEPTED', (data) => {
+        if (!data.callId || (callIdRef.current && data.callId !== callIdRef.current)) return;
+        setVideoUpgradeRequest(null);
+        setVideoUpgradePending(false);
+        performVideoUpgrade();
+      }),
+
+      socket.on('CALL_VIDEO_UPGRADE_DECLINED', (data) => {
+        if (!data.callId || (callIdRef.current && data.callId !== callIdRef.current)) return;
+        setVideoUpgradePending(false);
+        notify(`${data.from || 'Participant'} declined the video call request.`);
+      }),
+
       socket.on('CALL_PARTICIPANT_LEFT', (data) => {
         if (callIdRef.current && data.callId !== callIdRef.current) return;
         closePeer(data.username);
@@ -1428,7 +1579,7 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
       }),
     ];
     return () => offs.forEach((o) => o());
-  }, [cleanup, closePeer, ensureTimerRunning, fetchIceServers, flushIceFor, getOrCreatePC, notify, sendMediaState]);
+  }, [cleanup, closePeer, ensureTimerRunning, fetchIceServers, flushIceFor, getOrCreatePC, notify, performVideoUpgrade, sendMediaState]);
 
   return {
     callState,
@@ -1455,6 +1606,11 @@ export function useGroupWebRTC(room, myUsername, showToast, token = null) {
     switchCamera,
     isScreenSharing,
     toggleScreenShare,
+    videoUpgradeRequest,
+    videoUpgradePending,
+    requestVideoUpgrade,
+    acceptVideoUpgrade,
+    declineVideoUpgrade,
     ringBlocked,
     enableRingSound: () => {
       getRingAudioCtx();
@@ -1659,7 +1815,7 @@ function AddToCallModal({ friends = [], participants = [], invited = [], onInvit
         <div className="gc-add-hdr">
           <div>
             <h3>Add Friend to Call</h3>
-            <p>Apna koi bhi online friend add karo — zaroori nahi wo dusre members ka bhi friend ho.</p>
+            <p>Add any of your online friends — they do not need to be friends with other members in the call.</p>
           </div>
           <button className="gc-add-close" onClick={onClose} title="Close"><IcoX size={15} /></button>
         </div>
@@ -1743,6 +1899,11 @@ export function GroupCallOverlay({
   onSwitchCamera,
   isScreenSharing = false,
   onToggleScreenShare,
+  videoUpgradeRequest = null,
+  videoUpgradePending = false,
+  onRequestVideoUpgrade,
+  onAcceptVideoUpgrade,
+  onDeclineVideoUpgrade,
   onAddParticipant,
   ringBlocked = false,
   onEnableRingSound,
@@ -2109,6 +2270,18 @@ export function GroupCallOverlay({
                   )}
                 </div>
                 <div className="gc-audio-add-wrap">
+                  {isActive && !isVideo && onRequestVideoUpgrade && (
+                    <button
+                      type="button"
+                      className={`gc-audio-add-btn gc-upgrade-video-btn ${videoUpgradePending ? 'pending' : ''}`}
+                      disabled={videoUpgradePending}
+                      onClick={onRequestVideoUpgrade}
+                      title="Request to switch this voice call to video without hanging up"
+                    >
+                      <CamIcon off={false} />
+                      <span>{videoUpgradePending ? 'Waiting for reply…' : 'Switch to Video'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="gc-audio-add-btn"
@@ -2131,6 +2304,16 @@ export function GroupCallOverlay({
                       <CamIcon off={isCamOff} />
                     </button>
                   )}
+                  {!isVideo && isActive && onRequestVideoUpgrade && (
+                    <button
+                      className={`gc-ctrl upgrade-video ${videoUpgradePending ? 'warn' : ''}`}
+                      onClick={onRequestVideoUpgrade}
+                      disabled={videoUpgradePending}
+                      title={videoUpgradePending ? 'Waiting for permission…' : 'Switch to video call'}
+                    >
+                      <CamIcon off={false} />
+                    </button>
+                  )}
                   {isVideo && isActive && (
                     <button className="gc-ctrl" onClick={onSwitchCamera} title="Switch front/back camera">
                       <FlipCamIcon />
@@ -2148,13 +2331,37 @@ export function GroupCallOverlay({
                   <button className="gc-ctrl add" onClick={() => setShowAddModal(true)} title="Add friend to this call">
                     <AddPersonIcon />
                   </button>
-                  <button className="gc-ctrl chat" onClick={() => setMinimized(true)} title="Minimize & Chat">
+                  <button className="gc-ctrl chat" onClick={() => setMinimized(true)} title="Minimise & Chat">
                     <ChatBubbleIcon />
                   </button>
                   <button className="gc-ctrl end" onClick={onEnd} title="Leave / End call">
                     <PhoneOffIcon />
                   </button>
                 </>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {videoUpgradeRequest && isActive && !isVideo && (
+        <div className="gc-upgrade-prompt-backdrop">
+          <div className="gc-upgrade-prompt-card" role="dialog" aria-modal="true" aria-label="Video call request">
+            <div className="gc-upgrade-prompt-icon">
+              <CamIcon off={false} />
+            </div>
+            <div className="gc-upgrade-prompt-body">
+              <h4>Switch to video call?</h4>
+              <p>
+                <strong>@{videoUpgradeRequest.from}</strong> wants to convert this voice call into a video call. Your call will stay connected.
+              </p>
+            </div>
+            <div className="gc-upgrade-prompt-actions">
+              <button type="button" className="gc-upgrade-decline" onClick={onDeclineVideoUpgrade}>
+                Keep Audio
+              </button>
+              <button type="button" className="gc-upgrade-accept" onClick={onAcceptVideoUpgrade}>
+                Accept Video
+              </button>
             </div>
           </div>
         </div>

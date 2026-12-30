@@ -2346,6 +2346,209 @@ app.delete('/api/notifications', requireAuth, async (req, res) => {
 });
 
 // ─────────────────────────────────────────────
+// KRCC Capsules (Time-Lock & 2-of-2 Mutual Reveal Pacts)
+// ─────────────────────────────────────────────
+function computeSealHash(username, nonce, text) {
+  return require('crypto')
+    .createHash('sha256')
+    .update(`${username}::${nonce}::${text}`)
+    .digest('hex');
+}
+
+function serializeCapsule(cap, viewer, userMap) {
+  if (!cap) return null;
+  const now = Date.now();
+  const isTimeLock = cap.mode === 'timelock';
+  const isUnlocked = isTimeLock
+    ? now >= Number(cap.unlockAt || 0)
+    : Boolean(cap.recipientSubmittedAt);
+  const cu = userMap?.get(cap.creator);
+  const ru = userMap?.get(cap.recipient);
+  const remainingMs = isTimeLock ? Math.max(0, Number(cap.unlockAt || 0) - now) : 0;
+
+  return {
+    id: cap.id,
+    mode: cap.mode,
+    title: cap.title || (isTimeLock ? 'Time-Lock Capsule' : 'Mutual Reveal Pact'),
+    prompt: cap.prompt || '',
+    creator: cap.creator,
+    creatorName: cu?.name || cap.creator,
+    creatorAvatar: cu?.avatarUrl || null,
+    recipient: cap.recipient,
+    recipientName: ru?.name || cap.recipient,
+    recipientAvatar: ru?.avatarUrl || null,
+    isCreator: viewer === cap.creator,
+    isRecipient: viewer === cap.recipient,
+    isUnlocked,
+    remainingMs,
+    unlockAt: cap.unlockAt || null,
+    unlockedAt: isTimeLock ? (isUnlocked ? cap.unlockAt : null) : (cap.unlockedAt || null),
+    createdAt: cap.createdAt,
+    // SHA-256 commitment hashes are always visible so neither party can tamper after sealing
+    creatorSealHash: cap.creatorSealHash,
+    recipientSealHash: cap.recipientSealHash || null,
+    hasRecipientSealed: Boolean(cap.recipientSubmittedAt),
+    // Strict server-side seal: payloads NEVER leave the server until unlock condition is met!
+    creatorMessage: isUnlocked ? cap.creatorMessage : null,
+    recipientMessage: isUnlocked ? (cap.recipientMessage || null) : null,
+  };
+}
+
+app.get('/api/capsules', requireAuth, async (req, res) => {
+  const [list, allUsers] = await Promise.all([
+    db.listCapsulesForUser(req.user.username, 80),
+    db.listUsers(),
+  ]);
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+  const capsules = list.map((c) => serializeCapsule(c, req.user.username, userMap));
+  const pendingPacts = capsules.filter(
+    (c) => c.mode === 'pact' && c.isRecipient && !c.isUnlocked
+  ).length;
+  res.json({ capsules, pendingPacts, serverNow: Date.now() });
+});
+
+app.post('/api/capsules', requireAuth, async (req, res) => {
+  const { mode, recipient, title, prompt, message, unlockAt } = req.body || {};
+  const cleanMode = mode === 'pact' ? 'pact' : 'timelock';
+  const cleanRecipient = String(recipient || '').trim();
+  const cleanTitle = String(title || '').trim().slice(0, 80);
+  const cleanPrompt = String(prompt || '').trim().slice(0, 240);
+  const cleanMsg = String(message || '').trim().slice(0, 1500);
+
+  if (!cleanMsg) {
+    return res.status(400).json({ error: 'Write a secret message to seal inside the capsule.' });
+  }
+  if (!cleanRecipient) {
+    return res.status(400).json({ error: 'Choose a recipient.' });
+  }
+
+  const isSelf = cleanRecipient === req.user.username;
+  if (cleanMode === 'pact' && isSelf) {
+    return res.status(400).json({ error: 'Mutual Reveal Pact requires a friend to seal with you.' });
+  }
+
+  const targetUser = isSelf ? req.user : await db.findUser(cleanRecipient);
+  if (!targetUser || targetUser.banned) {
+    return res.status(404).json({ error: 'Recipient not found.' });
+  }
+  if (!isSelf) {
+    if ((req.user.blockedUsers || []).includes(cleanRecipient) || (targetUser.blockedUsers || []).includes(req.user.username)) {
+      return res.status(403).json({ error: 'Cannot send a capsule to this user.' });
+    }
+    if (!(req.user.friends || []).includes(cleanRecipient)) {
+      return res.status(403).json({ error: 'You can send Capsules only to your friends.' });
+    }
+  }
+
+  let parsedUnlockAt = null;
+  if (cleanMode === 'timelock') {
+    parsedUnlockAt = Number(unlockAt);
+    if (!Number.isFinite(parsedUnlockAt) || parsedUnlockAt <= Date.now() + 10_000) {
+      return res.status(400).json({ error: 'Choose a future unlock time (at least 1 minute ahead).' });
+    }
+    if (parsedUnlockAt > Date.now() + 366 * 24 * 60 * 60 * 1000) {
+      return res.status(400).json({ error: 'Unlock time must be within 1 year.' });
+    }
+  }
+
+  const nonce = require('crypto').randomBytes(12).toString('hex');
+  const cap = await db.createCapsule({
+    id: `cap-${Date.now()}-${require('crypto').randomBytes(3).toString('hex')}`,
+    mode: cleanMode,
+    title: cleanTitle || (cleanMode === 'timelock' ? 'Time-Lock Capsule' : 'Mutual Reveal Pact'),
+    prompt: cleanPrompt,
+    creator: req.user.username,
+    recipient: cleanRecipient,
+    creatorMessage: cleanMsg,
+    creatorNonce: nonce,
+    creatorSealHash: computeSealHash(req.user.username, nonce, cleanMsg),
+    recipientMessage: null,
+    recipientNonce: null,
+    recipientSealHash: null,
+    recipientSubmittedAt: null,
+    unlockAt: parsedUnlockAt,
+    unlockedAt: null,
+    createdAt: Date.now(),
+  });
+
+  const allUsers = await db.listUsers();
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+
+  sendToUsername(req.user.username, { type: 'CAPSULE_UPDATE', capsuleId: cap.id, action: 'created' });
+  if (!isSelf) {
+    sendToUsername(cleanRecipient, { type: 'CAPSULE_UPDATE', capsuleId: cap.id, action: 'created' });
+    pushNotification({
+      recipient: cleanRecipient,
+      type: 'capsule',
+      actor: req.user.username,
+      actorName: req.user.name || req.user.username,
+      message: cleanMode === 'pact'
+        ? `${req.user.name || req.user.username} challenged you to a Mutual Reveal Pact: "${cap.title}"`
+        : `${req.user.name || req.user.username} sent you a Time-Lock Capsule: "${cap.title}"`,
+    });
+  }
+
+  res.status(201).json({ ok: true, capsule: serializeCapsule(cap, req.user.username, userMap) });
+});
+
+app.post('/api/capsules/:id/respond', requireAuth, async (req, res) => {
+  const cap = await db.getCapsuleById(req.params.id);
+  if (!cap) return res.status(404).json({ error: 'Capsule not found.' });
+  if (cap.mode !== 'pact') {
+    return res.status(400).json({ error: 'Only Mutual Reveal Pact capsules accept a reply.' });
+  }
+  if (cap.recipient !== req.user.username) {
+    return res.status(403).json({ error: 'Only the invited friend can seal the other half.' });
+  }
+  if (cap.recipientSubmittedAt) {
+    return res.status(409).json({ error: 'This pact is already unlocked.' });
+  }
+  const cleanMsg = String(req.body?.message || '').trim().slice(0, 1500);
+  if (!cleanMsg) {
+    return res.status(400).json({ error: 'Write your answer to unlock both sides simultaneously.' });
+  }
+
+  const nonce = require('crypto').randomBytes(12).toString('hex');
+  const now = Date.now();
+  const updated = await db.updateCapsule(cap.id, {
+    recipientMessage: cleanMsg,
+    recipientNonce: nonce,
+    recipientSealHash: computeSealHash(req.user.username, nonce, cleanMsg),
+    recipientSubmittedAt: now,
+    unlockedAt: now,
+  });
+
+  const allUsers = await db.listUsers();
+  const userMap = new Map(allUsers.map((u) => [u.username, u]));
+
+  sendToUsername(cap.creator, { type: 'CAPSULE_UPDATE', capsuleId: cap.id, action: 'unlocked' });
+  sendToUsername(cap.recipient, { type: 'CAPSULE_UPDATE', capsuleId: cap.id, action: 'unlocked' });
+  pushNotification({
+    recipient: cap.creator,
+    type: 'capsule',
+    actor: req.user.username,
+    actorName: req.user.name || req.user.username,
+    message: `${req.user.name || req.user.username} sealed their half — "${cap.title}" is now UNLOCKED for both!`,
+  });
+
+  res.json({ ok: true, capsule: serializeCapsule(updated, req.user.username, userMap) });
+});
+
+app.delete('/api/capsules/:id', requireAuth, async (req, res) => {
+  const cap = await db.getCapsuleById(req.params.id);
+  if (!cap) return res.status(404).json({ error: 'Capsule not found.' });
+  if (cap.creator !== req.user.username && cap.recipient !== req.user.username && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Not allowed to delete this capsule.' });
+  }
+  await db.deleteCapsule(cap.id);
+  sendToUsername(cap.creator, { type: 'CAPSULE_UPDATE', capsuleId: cap.id, action: 'deleted' });
+  if (cap.recipient !== cap.creator) {
+    sendToUsername(cap.recipient, { type: 'CAPSULE_UPDATE', capsuleId: cap.id, action: 'deleted' });
+  }
+  res.json({ ok: true });
+});
+
+// ─────────────────────────────────────────────
 // Persistent Search History REST APIs (never auto-clears!)
 // ─────────────────────────────────────────────
 app.get('/api/search-history', requireAuth, async (req, res) => {

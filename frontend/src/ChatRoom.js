@@ -8,6 +8,7 @@ import NotificationsPanel from './NotificationsPanel';
 import SearchPage from './SearchPage';
 import ProfilePage from './ProfilePage';
 import KrccLogo from './KrccLogo';
+import CapsulesPanel from './CapsulesPanel';
 import {
   IcoLock,
   IcoUsers,
@@ -447,7 +448,19 @@ export default function ChatRoom({
   const [typers, setTypers] = useState([]);
   const [dmTyping, setDmTyping] = useState({}); // { [peer]: bool }
   const [mainTab, setMainTab] = useState('home'); // 'home' | 'messages' | 'rooms' | 'search' | 'profile'
-  const [msgFolder, setMsgFolder] = useState('chats'); // 'chats' | 'calls'
+  const [msgFolder, setMsgFolder] = useState('chats'); // 'chats' | 'calls' | 'capsules'
+  const [pendingCapsules, setPendingCapsules] = useState(0);
+
+  useEffect(() => {
+    const syncCapCount = () => {
+      apiFetch('/api/capsules', { token })
+        .then((res) => setPendingCapsules(Number(res.pendingPacts || 0)))
+        .catch(() => {});
+    };
+    syncCapCount();
+    const offCap = socket.on('CAPSULE_UPDATE', syncCapCount);
+    return () => offCap();
+  }, [token]);
   const [inConversation, setInConversation] = useState(false); // mobile full-screen active chat
   const [dmThreads, setDmThreads] = useState([]);
   const [chatSearch, setChatSearch] = useState('');
@@ -2495,6 +2508,15 @@ export default function ChatRoom({
                     <IcoPhone size={14} />
                     <span>Calls</span>
                   </button>
+                  <button
+                    type="button"
+                    className={`folder-tab icon-chip ${msgFolder === 'capsules' ? 'active' : ''}`}
+                    onClick={() => setMsgFolder('capsules')}
+                  >
+                    <IcoLock size={14} />
+                    <span>Capsules</span>
+                    {pendingCapsules > 0 && <span className="s-badge">{pendingCapsules}</span>}
+                  </button>
                 </div>
 
                 {msgFolder === 'calls' ? (
@@ -2507,6 +2529,14 @@ export default function ChatRoom({
                     onClearAll={clearCallHistory}
                     onOpenProfile={openUserProfile}
                     onOpenAddFriend={() => goToTab('search')}
+                  />
+                ) : msgFolder === 'capsules' ? (
+                  <CapsulesPanel
+                    token={token}
+                    currentUser={currentUser}
+                    friends={friends}
+                    onPendingChange={setPendingCapsules}
+                    showToast={showToast}
                   />
                 ) : (
                   <div className="sidebar-scroll">

@@ -3483,3 +3483,314 @@
   text-align: center;
   letter-spacing: 0.08em;
 }
+
+/* ═══════════════════════════════════════════════════
+   KRCC Capsules — Time-Lock & 2-of-2 Mutual Reveal Pacts
+   ═══════════════════════════════════════════════════ */
+
+.capsules-panel {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cap-hero {
+  background: linear-gradient(145deg, rgba(15, 118, 110, 0.16) 0%, rgba(14, 116, 144, 0.12) 100%);
+  border: 1px solid rgba(45, 212, 191, 0.25);
+  border-radius: 14px;
+  padding: 13px;
+}
+.cap-hero-title {
+  font-family: var(--font-head);
+  font-size: 14.5px;
+  font-weight: 800;
+  color: var(--accent);
+  margin-bottom: 4px;
+}
+.cap-hero-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  margin-bottom: 10px;
+}
+.cap-hero-btns {
+  display: flex;
+  gap: 8px;
+}
+.cap-cta {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: transform 0.12s ease, opacity 0.12s ease;
+}
+.cap-cta:active { transform: scale(0.98); }
+.cap-cta.primary {
+  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-strong) 100%);
+  color: var(--accent-ink);
+}
+.cap-cta.pact {
+  background: rgba(167, 139, 250, 0.14);
+  color: #c4b5fd;
+  border-color: rgba(167, 139, 250, 0.35);
+}
+.cap-cta:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.cap-filters {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.cap-filters::-webkit-scrollbar { display: none; }
+
+.cap-empty {
+  text-align: center;
+  padding: 32px 16px;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.cap-empty p {
+  font-family: var(--font-head);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+.cap-empty span {
+  font-size: 12px;
+  max-width: 240px;
+  line-height: 1.4;
+}
+
+.cap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cap-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cap-card.locked.mode-time {
+  border-color: rgba(251, 191, 36, 0.3);
+  background: linear-gradient(160deg, rgba(251, 191, 36, 0.05) 0%, var(--bg-surface) 60%);
+}
+.cap-card.locked.mode-pact {
+  border-color: rgba(167, 139, 250, 0.34);
+  background: linear-gradient(160deg, rgba(167, 139, 250, 0.06) 0%, var(--bg-surface) 60%);
+}
+.cap-card.unlocked {
+  border-color: rgba(52, 211, 153, 0.34);
+  background: linear-gradient(160deg, rgba(52, 211, 153, 0.06) 0%, var(--bg-surface) 60%);
+}
+
+.cap-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cap-mode-pill {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.cap-mode-pill.time {
+  background: var(--amber-dim);
+  color: var(--amber);
+}
+.cap-mode-pill.pact {
+  background: rgba(167, 139, 250, 0.14);
+  color: #c4b5fd;
+}
+.cap-mode-pill.open {
+  background: var(--green-dim);
+  color: var(--green);
+}
+.cap-peer {
+  flex: 1;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cap-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 6px;
+}
+.cap-del-btn:hover { color: var(--red); background: var(--red-dim); }
+
+.cap-title {
+  font-family: var(--font-head);
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.cap-prompt {
+  font-size: 12.5px;
+  color: var(--text-soft);
+  font-style: italic;
+}
+
+.cap-timer-box {
+  background: #0d1016;
+  border: 1px dashed rgba(251, 191, 36, 0.35);
+  border-radius: 10px;
+  padding: 12px;
+  text-align: center;
+}
+.cap-timer-val {
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--amber);
+  letter-spacing: 0.05em;
+}
+.cap-timer-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.cap-pact-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cap-seal-step {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+.cap-seal-step.done {
+  background: var(--green-dim);
+  color: var(--green);
+}
+.cap-seal-step.wait {
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+.cap-wait-note {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+.cap-reply-wrap { margin-top: 8px; }
+.cap-textarea {
+  width: 100%;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text);
+  padding: 8px 10px;
+  font-size: 12.5px;
+  resize: vertical;
+}
+
+.cap-reveal-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cap-msg-block {
+  background: var(--bg-elevated);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 9px 11px;
+}
+.cap-msg-block.peer {
+  border-left-color: #c4b5fd;
+}
+.cap-msg-author {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+  margin-bottom: 2px;
+}
+.cap-msg-block.peer .cap-msg-author {
+  color: #c4b5fd;
+}
+.cap-msg-block p {
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cap-hash-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+.cap-hash-chip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-faint);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 6px;
+}
+.cap-hash-chip.peer {
+  color: #a78bfa;
+  border-color: rgba(167, 139, 250, 0.25);
+}
+
+.cap-mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: #0d1016;
+  padding: 4px;
+  border-radius: 10px;
+  margin-bottom: 12px;
+}
+.cap-mode-switch button {
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.cap-mode-switch button.active {
+  background: var(--bg-elevated);
+  color: var(--accent);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+.cap-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

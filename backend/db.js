@@ -180,13 +180,32 @@ const auditLogSchema = new mongoose.Schema({
 const notificationSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true, index: true },
   recipient: { type: String, required: true, index: true },
-  type: { type: String, required: true }, // react | comment | friend_request | friend_accept | login
+  type: { type: String, required: true }, // react | comment | friend_request | friend_accept | login | capsule
   actor: { type: String, default: '' },
   actorName: { type: String, default: '' },
   message: { type: String, default: '' },
   postId: { type: String, default: null },
   reactionType: { type: String, default: null },
   read: { type: Boolean, default: false, index: true },
+  createdAt: { type: Number, default: () => Date.now(), index: true },
+});
+
+const capsuleSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  mode: { type: String, enum: ['timelock', 'pact'], required: true },
+  title: { type: String, default: 'Sealed Capsule' },
+  prompt: { type: String, default: '' },
+  creator: { type: String, required: true, index: true },
+  recipient: { type: String, required: true, index: true },
+  creatorMessage: { type: String, required: true },
+  creatorSealHash: { type: String, required: true },
+  creatorNonce: { type: String, default: '' },
+  recipientMessage: { type: String, default: null },
+  recipientSealHash: { type: String, default: null },
+  recipientNonce: { type: String, default: null },
+  recipientSubmittedAt: { type: Number, default: null },
+  unlockAt: { type: Number, default: null, index: true },
+  unlockedAt: { type: Number, default: null },
   createdAt: { type: Number, default: () => Date.now(), index: true },
 });
 
@@ -200,6 +219,7 @@ const PostModel = mongoose.model('Post', postSchema);
 const SettingModel = mongoose.model('Setting', settingSchema);
 const AuditLogModel = mongoose.model('AuditLog', auditLogSchema);
 const NotificationModel = mongoose.model('Notification', notificationSchema);
+const CapsuleModel = mongoose.model('Capsule', capsuleSchema);
 
 function normalizeMongoUri(raw) {
   const m = (raw || '').trim().match(/^(mongodb(?:\+srv)?:\/\/)([^:]+):(.*)@([^@\/]+)(\/.*)?$/);
@@ -1056,6 +1076,68 @@ async function clearNotificationsForUser(username) {
   return true;
 }
 
+// ─────────────────────────────────────────────
+// KRCC Capsules (Time-Lock & 2-of-2 Mutual Reveal Pacts)
+// ─────────────────────────────────────────────
+async function createCapsule(capsuleObj) {
+  if (mongoConnected) {
+    const doc = await CapsuleModel.create(capsuleObj);
+    return doc.toObject();
+  }
+  const db = store.getDb();
+  if (!Array.isArray(db.capsules)) db.capsules = [];
+  db.capsules.unshift(capsuleObj);
+  store.saveDb();
+  return capsuleObj;
+}
+
+async function getCapsuleById(id) {
+  if (mongoConnected) {
+    return CapsuleModel.findOne({ id }).lean();
+  }
+  const db = store.getDb();
+  return (db.capsules || []).find((c) => c.id === id) || null;
+}
+
+async function listCapsulesForUser(username, limit = 80) {
+  if (mongoConnected) {
+    return CapsuleModel.find({
+      $or: [{ creator: username }, { recipient: username }],
+    })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .lean();
+  }
+  const db = store.getDb();
+  return (db.capsules || [])
+    .filter((c) => c.creator === username || c.recipient === username)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    .slice(0, limit);
+}
+
+async function updateCapsule(id, patch) {
+  if (mongoConnected) {
+    return CapsuleModel.findOneAndUpdate({ id }, { $set: patch }, { returnDocument: 'after' }).lean();
+  }
+  const db = store.getDb();
+  const cap = (db.capsules || []).find((c) => c.id === id);
+  if (!cap) return null;
+  Object.assign(cap, patch);
+  store.saveDb();
+  return cap;
+}
+
+async function deleteCapsule(id) {
+  if (mongoConnected) {
+    await CapsuleModel.deleteOne({ id });
+    return true;
+  }
+  const db = store.getDb();
+  db.capsules = (db.capsules || []).filter((c) => c.id !== id);
+  store.saveDb();
+  return true;
+}
+
 module.exports = {
   initDb,
   isMongoConnected,
@@ -1110,4 +1192,9 @@ module.exports = {
   markNotificationRead,
   markAllNotificationsRead,
   clearNotificationsForUser,
+  createCapsule,
+  getCapsuleById,
+  listCapsulesForUser,
+  updateCapsule,
+  deleteCapsule,
 };

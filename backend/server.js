@@ -3225,6 +3225,10 @@ wss.on('connection', (ws) => {
     const client = clients.get(ws) || {};
 
     switch (data.type) {
+      case 'PING':
+        sendTo(ws, { type: 'PONG', ts: Number(data.ts) || Date.now() });
+        return;
+
       case 'AUTH':
       case 'LOGIN': {
         const decoded = store.verifyToken(data.token);

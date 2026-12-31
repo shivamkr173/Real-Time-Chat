@@ -14,6 +14,9 @@ import CreateGroupModal from './GroupChatModal';
 import GroupChatView from './GroupChatView';
 import ChatThemeModal, { loadChatThemePrefs, getChatBackgroundStyle } from './ChatThemeModal';
 import ViewOnceModal from './ViewOnceModal';
+import CommandPalette from './CommandPalette';
+import SafetyNumberModal from './SafetyNumberModal';
+import ChatInfoDrawer from './ChatInfoDrawer';
 import {
   IcoLock,
   IcoUsers,
@@ -43,6 +46,7 @@ import {
   IcoArrowLeft,
   IcoUserPlus,
   IcoHome,
+  IcoInfo,
 } from './Icons';
 import { useGroupWebRTC, GroupCallOverlay } from './GroupCall';
 import {
@@ -152,6 +156,33 @@ function isLikelyImage(fileType, fileName) {
 function isLikelyVideo(fileType, fileName) {
   if (fileType && fileType.startsWith('video/')) return true;
   return /\.(mp4|mov|webm|m4v|mkv|ogv)$/i.test(fileName || '');
+}
+
+const URL_REGEX = /(https?:\/\/[^\s<>'"]+)/g;
+function renderTextWithLinks(text) {
+  if (!text || !/https?:\/\//i.test(text)) return text;
+  const parts = String(text).split(URL_REGEX);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//i.test(part)) {
+      const trailing = part.match(/[.,!?;:)\]]+$/)?.[0] || '';
+      const cleanUrl = trailing ? part.slice(0, -trailing.length) : part;
+      return (
+        <React.Fragment key={idx}>
+          <a
+            href={cleanUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="msg-link"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {cleanUrl}
+          </a>
+          {trailing}
+        </React.Fragment>
+      );
+    }
+    return part;
+  });
 }
 
 // Compress mobile camera photos (often 4-12 MB) to ~120-250 KB JPEG so E2EE WebSocket + Atlas never drop/timeout
@@ -440,7 +471,7 @@ function Message({
                   <IcoDownload size={15} />
                 </a>
               )}
-              {msg.text && <span className="msg-text">{msg.text}</span>}
+              {msg.text && <span className="msg-text">{renderTextWithLinks(msg.text)}</span>}
               {showCipher && msg.ciphertext && (
                 <div className="cipher-preview">
                   <div><strong>IV:</strong> {msg.iv}</div>
@@ -635,6 +666,29 @@ export default function ChatRoom({
   const [showThemeModal, setShowThemeModal] = useState(false);
   const [viewOnceMode, setViewOnceMode] = useState(false);
   const [viewOnceItem, setViewOnceItem] = useState(null);
+  const [showCmdK, setShowCmdK] = useState(false);
+  const [showSafetyModal, setShowSafetyModal] = useState(false);
+  const [showInfoDrawer, setShowInfoDrawer] = useState(false);
+  const [safetyPeerKey, setSafetyPeerKey] = useState(null);
+  const [connStatus, setConnStatus] = useState(socket.status || 'connected');
+  const [rttMs, setRttMs] = useState(socket.rttMs || null);
+
+  useEffect(() => {
+    const offStatus = socket.on('_status', (d) => setConnStatus(d.status || 'connected'));
+    const offLat = socket.on('_latency', (d) => { if (typeof d.rttMs === 'number') setRttMs(d.rttMs); });
+    const onGlobalKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && String(e.key).toLowerCase() === 'k') {
+        e.preventDefault();
+        setShowCmdK((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => {
+      offStatus();
+      offLat();
+      window.removeEventListener('keydown', onGlobalKey);
+    };
+  }, []);
   const [ctxMenu, setCtxMenu] = useState(null);           // { msg, x, y }
   const [infoMsg, setInfoMsg] = useState(null);
   const [forwardMsgs, setForwardMsgs] = useState([]);
@@ -1089,6 +1143,52 @@ export default function ChatRoom({
       });
     } catch {}
   }, [room, token, username, viewOnceItem]);
+
+  const openSafetyNumber = useCallback(async () => {
+    if (activeChatRef.current.type !== 'dm' || !activeChatRef.current.peer) return;
+    const peer = activeChatRef.current.peer;
+    setShowSafetyModal(true);
+    let pk = friends.find((f) => f.username === peer)?.publicKey || null;
+    if (!pk) {
+      try {
+        const res = await apiFetch(`/api/users/${encodeURIComponent(peer)}/key`, { token });
+        pk = res?.publicKey || null;
+      } catch {}
+    }
+    setSafetyPeerKey(pk);
+  }, [friends, token]);
+
+  const exportActiveTranscript = useCallback(() => {
+    const isDm = activeChatRef.current.type === 'dm';
+    const label = isDm ? `dm-${activeChatRef.current.peer}` : `room-${room}`;
+    const list = isDm ? (dmMessages[activeChatRef.current.peer] || []) : roomMessages;
+    const header = [
+      `KRCC Chat Transcript — ${isDm ? `@${activeChatRef.current.peer}` : `#${room}`}`,
+      `Exported: ${new Date().toLocaleString('en-GB')}`,
+      `Messages: ${list.length}`,
+      '------------------------------------------------------------',
+      '',
+    ];
+    const lines = list
+      .filter((m) => !m.system)
+      .map((m) => {
+        const ts = m.timestamp ? new Date(m.timestamp).toLocaleString('en-GB') : '';
+        if (m.deletedForAll) return `[${ts}] @${m.sender}: (message deleted)`;
+        if (m.viewOnce) return `[${ts}] @${m.sender}: (view-once item)`;
+        const body = m.text || (m.isVoice ? '[Voice note]' : m.fileName ? `[Attachment: ${m.fileName}]` : '');
+        return `[${ts}] @${m.sender}: ${body}`;
+      });
+    const blob = new Blob([[...header, ...lines].join('\n')], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `krcc-${label}-${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast('Chat transcript exported');
+  }, [dmMessages, room, roomMessages, showToast]);
 
   const deleteOneCallLog = async (callId) => {
     try {
@@ -2121,6 +2221,72 @@ export default function ChatRoom({
         />
       )}
 
+      <CommandPalette
+        open={showCmdK}
+        onClose={() => setShowCmdK(false)}
+        friends={friends}
+        rooms={roomsList}
+        groups={groups}
+        isAdmin={currentUser?.role === 'admin'}
+        inConversation={inConversation}
+        activeChat={activeChat}
+        onGoTab={goToTab}
+        onOpenDm={(f) => { setActiveGroup(null); openDmWithFriend(f); }}
+        onOpenRoom={(rName) => { setActiveGroup(null); openRoomChat(rName); }}
+        onOpenGroup={(g) => { setActiveGroup(g); setInConversation(true); }}
+        onOpenCalls={() => { setInConversation(false); setMainTab('messages'); setMsgFolder('calls'); fetchCallLogs(); }}
+        onOpenCapsules={() => { setInConversation(false); setMainTab('messages'); setMsgFolder('capsules'); }}
+        onOpenNotifications={() => { setShowNotifications(true); fetchNotifications(); }}
+        onOpenTheme={() => setShowThemeModal(true)}
+        onOpenNewRoom={() => setShowNewRoom(true)}
+        onOpenNewGroup={() => setShowNewGroup(true)}
+        onToggleViewOnce={() => {
+          setViewOnceMode((prev) => {
+            const next = !prev;
+            showToast(next ? 'View once turned on for your next send' : 'View once turned off');
+            return next;
+          });
+        }}
+        onVoiceCall={handleVoiceCall}
+        onVideoCall={handleVideoCall}
+        onOpenSafetyNumber={openSafetyNumber}
+        onOpenAdmin={onOpenAdmin}
+        onLogout={onLogout}
+      />
+
+      <SafetyNumberModal
+        open={showSafetyModal && activeChat.type === 'dm'}
+        onClose={() => setShowSafetyModal(false)}
+        myUsername={username}
+        myPubKey={keyBundle?.publicKeyJwk || null}
+        peerUsername={activeChat.peer}
+        peerPubKey={safetyPeerKey}
+        connStatus={connStatus}
+        rttMs={rttMs}
+        onExportTranscript={exportActiveTranscript}
+        showToast={showToast}
+      />
+
+      <ChatInfoDrawer
+        open={showInfoDrawer && inConversation}
+        onClose={() => setShowInfoDrawer(false)}
+        activeChat={activeChat}
+        roomName={room}
+        roomObj={roomsList.find((r) => r.name === room) || null}
+        peerProfile={activeChat.type === 'dm' ? friends.find((f) => f.username === activeChat.peer) || null : null}
+        messages={rawMessages}
+        myUsername={username}
+        onPreviewImage={setPreviewImage}
+        onJumpToMsg={jumpToMessage}
+        onOpenTheme={() => setShowThemeModal(true)}
+        onOpenSafetyNumber={openSafetyNumber}
+        onExportTranscript={exportActiveTranscript}
+        onVoiceCall={handleVoiceCall}
+        onVideoCall={handleVideoCall}
+        onOpenProfile={openUserProfile}
+        showToast={showToast}
+      />
+
       {ctxMenu && (
         <MessageContextMenu
           msg={ctxMenu.msg}
@@ -2515,6 +2681,14 @@ export default function ChatRoom({
           <div className="nav-rail-bottom">
             <button
               type="button"
+              className="rail-btn rail-cmdk-btn"
+              onClick={() => setShowCmdK(true)}
+              title="Quick Command Palette (Ctrl+K / ⌘K)"
+            >
+              <span className="rail-cmdk-key">⌘K</span>
+            </button>
+            <button
+              type="button"
               className={`rail-btn ${showNotifications ? 'active' : ''}`}
               onClick={() => { setShowNotifications(true); fetchNotifications(); }}
               title="Notifications"
@@ -2539,6 +2713,13 @@ export default function ChatRoom({
           onTouchStart={handleSwipeStart}
           onTouchEnd={handleSwipeEnd}
         >
+          {connStatus === 'reconnecting' && (
+            <div className="conn-banner" role="status" aria-live="polite">
+              <span className="conn-banner-dot" />
+              <span>Connection interrupted — reconnecting automatically…</span>
+            </div>
+          )}
+
           {/* Contextual Top Header */}
           <header className="chat-header">
             <div className="chat-header-left">
@@ -2555,7 +2736,15 @@ export default function ChatRoom({
                   <div className="room-info">
                     {activeChat.type === 'dm' ? (
                       <>
-                        <span className="e2ee-pill icon-chip"><IcoLock size={11} /><span className="e2ee-pill-text">E2EE</span></span>
+                        <button
+                          type="button"
+                          className="e2ee-pill icon-chip e2ee-pill-btn"
+                          onClick={openSafetyNumber}
+                          title="Verify SHA-256 safety number & connection"
+                        >
+                          <IcoLock size={11} />
+                          <span className="e2ee-pill-text">E2EE</span>
+                        </button>
                         <span className="room-name" style={{ cursor: 'pointer' }} onClick={() => openUserProfile(activeChat.peer)}>
                           @{activeChat.peer}
                         </span>
@@ -2611,6 +2800,13 @@ export default function ChatRoom({
                   >
                     <IcoImage size={13} /> Theme
                   </button>
+                  <button
+                    className={`hdr-filter-btn hdr-desktop-only icon-chip ${showInfoDrawer ? 'active' : ''}`}
+                    onClick={() => setShowInfoDrawer(true)}
+                    title="Media, Files, Starred & Chat Info"
+                  >
+                    <IcoInfo size={13} /> Details
+                  </button>
                   {activeChat.type === 'room' && (
                     <span className="online-badge hdr-desktop-only"><span className="online-dot" />{roomUsers.length}</span>
                   )}
@@ -2644,6 +2840,20 @@ export default function ChatRoom({
                             onClick={() => { setShowMoreMenu(false); openUserProfile(activeChat.peer); }}
                           >
                             <IcoUser size={14} /> View Profile
+                          </button>
+                        )}
+                        <button
+                          className="hdr-more-item icon-chip"
+                          onClick={() => { setShowMoreMenu(false); setShowInfoDrawer(true); }}
+                        >
+                          <IcoInfo size={14} /> Media, Starred &amp; Details
+                        </button>
+                        {activeChat.type === 'dm' && (
+                          <button
+                            className="hdr-more-item icon-chip"
+                            onClick={() => { setShowMoreMenu(false); openSafetyNumber(); }}
+                          >
+                            <IcoShield size={14} /> Verify Safety Number
                           </button>
                         )}
                         <button

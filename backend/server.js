@@ -1691,6 +1691,119 @@ app.post('/api/auth/public-key', requireAuth, async (req, res) => {
   res.json({ ok: true });
 });
 
+// Server-side AES-256-GCM encrypted key vault so a user's own devices (phone, laptop,
+// cleared browser) share the same ECDH key pair and can decrypt older messages.
+const nodeCrypto = require('crypto');
+function deriveVaultKey(username) {
+  const secret = process.env.KRCC_KEY_VAULT_SECRET || process.env.JWT_SECRET || 'krcc-default-vault-secret-change-in-env';
+  return nodeCrypto.createHash('sha256').update(`${secret}:krcc-e2ee-vault:${String(username).toLowerCase()}`).digest();
+}
+function encryptVaultBundle(username, bundle) {
+  const key = deriveVaultKey(username);
+  const iv = nodeCrypto.randomBytes(12);
+  const cipher = nodeCrypto.createCipheriv('aes-256-gcm', key, iv);
+  const plain = JSON.stringify(bundle);
+  const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    v: 1,
+    x: bundle.publicKeyJwk.x,
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ct: enc.toString('base64'),
+    savedAt: Date.now(),
+  };
+}
+function decryptVaultBundle(username, record) {
+  if (!record?.ct || !record?.iv || !record?.tag) return null;
+  try {
+    const key = deriveVaultKey(username);
+    const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', key, Buffer.from(record.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(record.tag, 'base64'));
+    const dec = Buffer.concat([
+      decipher.update(Buffer.from(record.ct, 'base64')),
+      decipher.final(),
+    ]);
+    const parsed = JSON.parse(dec.toString('utf8'));
+    if (parsed?.publicKeyJwk?.x && parsed?.privateKeyJwk?.d) return parsed;
+  } catch {}
+  return null;
+}
+function isValidKeyBundle(b) {
+  return Boolean(b && b.publicKeyJwk?.x && b.publicKeyJwk?.y && b.privateKeyJwk?.d);
+}
+
+app.post('/api/auth/e2ee-key-vault', requireAuth, async (req, res) => {
+  const me = req.user;
+  const { primaryBundle, localBundles } = req.body || {};
+  const incoming = [];
+  if (isValidKeyBundle(primaryBundle)) incoming.push(primaryBundle);
+  if (Array.isArray(localBundles)) {
+    for (const b of localBundles) {
+      if (isValidKeyBundle(b)) incoming.push(b);
+    }
+  }
+
+  // Load existing encrypted vault + history from DB
+  const rawPrimary = me.e2eeKeyVault ? decryptVaultBundle(me.username, me.e2eeKeyVault) : null;
+  const existingHistRaw = Array.isArray(me.e2eeKeyHistory) ? me.e2eeKeyHistory : [];
+  const mergedMap = new Map(); // key = publicKeyJwk.x -> { bundle, record }
+
+  const putEntry = (bundle, existingRec = null) => {
+    if (!isValidKeyBundle(bundle)) return;
+    const x = bundle.publicKeyJwk.x;
+    if (!mergedMap.has(x)) {
+      mergedMap.set(x, { bundle, record: existingRec || encryptVaultBundle(me.username, bundle) });
+    }
+  };
+
+  if (rawPrimary) putEntry(rawPrimary, me.e2eeKeyVault);
+  for (const rec of existingHistRaw) {
+    const dec = decryptVaultBundle(me.username, rec);
+    if (dec) putEntry(dec, rec);
+  }
+  for (const b of incoming) {
+    putEntry(b);
+  }
+
+  // Keep existing canonical primary bundle if present so new devices never clobber it!
+  const canonical = rawPrimary || incoming[0] || null;
+  let canonicalRec = me.e2eeKeyVault || null;
+  if (!rawPrimary && canonical) {
+    canonicalRec = mergedMap.get(canonical.publicKeyJwk.x)?.record || encryptVaultBundle(me.username, canonical);
+  }
+
+  const historyRecords = [...mergedMap.values()].map((e) => e.record).slice(0, 12);
+  const historyBundles = [...mergedMap.values()].map((e) => e.bundle).slice(0, 12);
+
+  const patch = {};
+  let changed = false;
+  if (canonical && !rawPrimary) {
+    patch.e2eeKeyVault = canonicalRec;
+    patch.publicKey = canonical.publicKeyJwk;
+    changed = true;
+  } else if (canonical && (!me.publicKey || me.publicKey.x !== canonical.publicKeyJwk.x)) {
+    patch.publicKey = canonical.publicKeyJwk;
+    changed = true;
+  }
+  if (historyRecords.length !== existingHistRaw.length) {
+    patch.e2eeKeyHistory = historyRecords;
+    changed = true;
+  }
+  if (changed) {
+    await db.updateUser(me.username, patch);
+    if (patch.publicKey) {
+      notifyFriendsKeyUpdated(me.username, patch.publicKey).catch(() => {});
+    }
+  }
+
+  res.json({
+    ok: true,
+    primaryBundle: canonical,
+    historyBundles,
+  });
+});
+
 // ─────────────────────────────────────────────
 // Rooms, User Search & Profiles
 // ─────────────────────────────────────────────
@@ -3274,7 +3387,7 @@ wss.on('connection', (ws) => {
           return;
         }
 
-        if (data.publicKey) {
+        if (data.publicKey && (!user.e2eeKeyVault || !user.publicKey)) {
           await db.updateUser(user.username, { publicKey: data.publicKey });
           notifyFriendsKeyUpdated(user.username, data.publicKey).catch(() => {});
         }

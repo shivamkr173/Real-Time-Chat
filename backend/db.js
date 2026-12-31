@@ -49,6 +49,8 @@ const userSchema = new mongoose.Schema({
   statusText: { type: String, default: 'Available' },
   avatarUrl: { type: String, default: null },
   publicKey: { type: mongoose.Schema.Types.Mixed, default: null },
+  e2eeKeyVault: { type: mongoose.Schema.Types.Mixed, default: null },
+  e2eeKeyHistory: { type: mongoose.Schema.Types.Mixed, default: () => [] },
   friends: { type: [String], default: [] },
   incomingRequests: { type: [String], default: [] },
   outgoingRequests: { type: [String], default: [] },

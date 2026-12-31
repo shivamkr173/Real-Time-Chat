@@ -337,7 +337,7 @@ function Message({
           onTouchMove={cancelLp}
           onTouchCancel={cancelLp}
         >
-          {!selectMode && (
+          {!selectMode && !isDeleted && (
             <button
               type="button"
               className="msg-menu-btn"
@@ -760,7 +760,7 @@ export default function ChatRoom({
         if (decryptedAny) break;
       }
       if (!decryptedAny) {
-        plainText = '[Old encrypted message — different device key]';
+        plainText = '[Encrypted with a previous device key — open that device once to sync]';
       }
     } else {
       plainText = '[Encrypted message — key unavailable]';
@@ -773,6 +773,36 @@ export default function ChatRoom({
       encrypted: true,
     };
   }, [friends, keyBundle, token, username]);
+
+  // Automatically re-decrypt any previously locked DM messages as soon as the key vault syncs
+  useEffect(() => {
+    const onKeysSynced = async () => {
+      const cur = activeChatRef.current;
+      if (cur?.type !== 'dm' || !cur.peer) return;
+      const peer = cur.peer;
+      let targetList = null;
+      setDmMessages((prev) => {
+        const list = prev[peer] || [];
+        if (!list.some((m) => typeof m.text === 'string' && m.text.startsWith('[Encrypted with a previous device key'))) {
+          return prev;
+        }
+        targetList = list;
+        return prev;
+      });
+      if (!targetList) return;
+      const updated = await Promise.all(
+        targetList.map(async (m) => {
+          if (typeof m.text === 'string' && m.text.startsWith('[Encrypted with a previous device key')) {
+            return decryptDmItem(m, peer);
+          }
+          return m;
+        })
+      );
+      setDmMessages((prev) => ({ ...prev, [peer]: updated }));
+    };
+    window.addEventListener('krcc:keys-synced', onKeysSynced);
+    return () => window.removeEventListener('krcc:keys-synced', onKeysSynced);
+  }, [decryptDmItem]);
 
   // Helper to decrypt a Private Room message if passkey is unlocked
   const decryptRoomItem = useCallback(async (m) => {

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import socket from './socket';
 import { apiFetch } from './api';
-import { ensureKeyPair, getCachedKeyPair, keysMatch } from './crypto';
+import { ensureKeyPair, getCachedKeyPair, getAllLocalKeyBundles, saveSyncedKeyVault, keysMatch } from './crypto';
 import Login from './Login';
 import CompleteProfile from './CompleteProfile';
 import ChatRoom from './ChatRoom';
@@ -149,6 +149,23 @@ export default function App() {
     socket.send(payloads[1]);
   }, []);
 
+  const syncKeyVault = useCallback(async (token, username, fallbackBundle) => {
+    try {
+      const localBundles = getAllLocalKeyBundles();
+      const res = await apiFetch('/api/auth/e2ee-key-vault', {
+        method: 'POST',
+        token,
+        body: { primaryBundle: fallbackBundle || null, localBundles },
+      });
+      if (res?.primaryBundle) {
+        saveSyncedKeyVault(username, res.primaryBundle, res.historyBundles || []);
+        try { window.dispatchEvent(new CustomEvent('krcc:keys-synced')); } catch {}
+        return res.primaryBundle;
+      }
+    } catch {}
+    return fallbackBundle;
+  }, []);
+
   // Restore persistent browser login instantly from localStorage & verify silently in background
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -174,7 +191,8 @@ export default function App() {
     (async () => {
       try {
         const data = await apiFetch('/api/auth/me', { token: savedToken });
-        const keyBundle = await ensureKeyPair(data.user.username);
+        const localBundle = await ensureKeyPair(data.user.username);
+        const keyBundle = await syncKeyVault(savedToken, data.user.username, localBundle);
         if (keyBundle?.publicKeyJwk && !keysMatch(keyBundle.publicKeyJwk, data.user.publicKey)) {
           await apiFetch('/api/auth/public-key', {
             method: 'POST',
@@ -219,7 +237,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [connectSocketSession, initialBoot.cached]);
+  }, [connectSocketSession, initialBoot.cached, syncKeyVault]);
 
   const handleLogout = useCallback(() => {
     const savedToken = getStoredValue('krcc_token');
@@ -261,6 +279,19 @@ export default function App() {
     };
   }, [handleLogout]);
 
+  const applyVaultOnAuth = async (authData) => {
+    if (!authData?.token || !authData?.user?.username) return;
+    const synced = await syncKeyVault(authData.token, authData.user.username, authData.keyBundle);
+    if (synced && !keysMatch(synced.publicKeyJwk, authData.keyBundle?.publicKeyJwk)) {
+      const updated = { ...authData, keyBundle: synced };
+      saveSessionCache(updated);
+      setSession((prev) => (prev?.token === authData.token ? updated : prev));
+      if (authData.user?.profileCompleted !== false) {
+        connectSocketSession(authData.token, authData.room, synced.publicKeyJwk);
+      }
+    }
+  };
+
   const handleLogin = (authData) => {
     setStoredValue('krcc_token', authData.token);
     setStoredValue('krcc_room', authData.room);
@@ -270,6 +301,7 @@ export default function App() {
     }
     setSession(authData);
     setView('chat');
+    applyVaultOnAuth(authData);
   };
 
   const handleProfileCompleted = (authData) => {
@@ -279,6 +311,7 @@ export default function App() {
     connectSocketSession(authData.token, authData.room, authData.keyBundle?.publicKeyJwk);
     setSession(authData);
     setView('chat');
+    applyVaultOnAuth(authData);
   };
 
   const handleRoomChange = (newRoom) => {

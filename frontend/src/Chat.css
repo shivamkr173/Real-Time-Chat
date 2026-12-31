@@ -481,24 +481,25 @@
 
 .scroll-bottom-btn {
   position: sticky;
-  bottom: 12px;
+  bottom: 10px;
   align-self: flex-end;
-  margin-top: -42px;
+  margin-top: -28px;
+  margin-right: 2px;
   z-index: 15;
-  width: 38px;
-  height: 38px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   border: 1px solid rgba(45, 212, 191, 0.42);
   background: rgba(20, 24, 32, 0.94);
   backdrop-filter: blur(10px);
   color: var(--accent, #2dd4bf);
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 700;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
   transition: transform 0.14s, background 0.15s;
 }
 .scroll-bottom-btn:hover { background: var(--bg-hover, #222835); transform: translateY(-1px); }
@@ -1522,21 +1523,21 @@
   .hdr-call-btn.voice { color: #34d399; background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.28); }
   .hdr-call-btn.video { color: #2dd4bf; background: rgba(45, 212, 191, 0.12); border-color: rgba(45, 212, 191, 0.28); }
 
-  .chat-footer { padding: 7px 8px max(8px, env(safe-area-inset-bottom)); }
-  .input-row { gap: 5px; }
-  .input-tools-left { gap: 2px; }
-  .tool-btn { min-width: 34px; width: 34px; height: 36px; border-radius: 9px; }
-  .input-wrap { padding: 0 12px; border-radius: 20px; }
-  .chat-input { font-size: 15px; padding: 8px 0; line-height: 1.35; }
+  .chat-footer { padding: 7px 6px max(8px, env(safe-area-inset-bottom)); }
+  .input-row { gap: 4px; }
+  .input-tools-left { gap: 1px; }
+  .tool-btn { min-width: 30px; width: 30px; height: 34px; border-radius: 8px; padding: 0; }
+  .input-wrap { padding: 0 10px; border-radius: 20px; min-width: 0; }
+  .chat-input { font-size: 14px; padding: 8px 0; line-height: 1.35; }
   .chat-input::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .send-btn { min-width: 38px; width: 38px; height: 38px; }
-  .chat-messages { padding: 12px 10px 8px; }
+  .send-btn { min-width: 36px; width: 36px; height: 36px; }
+  .chat-messages { padding: 12px 10px 18px; }
   .field-row-2 { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 380px) {
   .online-badge { display: none; }
-  .tool-btn { min-width: 32px; width: 32px; height: 34px; }
+  .tool-btn { min-width: 28px; width: 28px; height: 32px; }
   .msg-bubble-wrap { max-width: 88%; }
   .chat-sidebar.open { width: min(88vw, 276px) !important; }
 }

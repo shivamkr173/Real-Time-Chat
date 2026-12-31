@@ -154,13 +154,13 @@
 .msg-bubble { position: relative; }
 .msg-menu-btn {
   position: absolute;
-  top: 5px;
-  right: 5px;
+  top: 6px;
+  right: 6px;
   width: 22px;
   height: 22px;
   border-radius: 50%;
   border: none;
-  background: rgba(14, 16, 20, 0.65);
+  background: rgba(14, 16, 20, 0.55);
   color: #f1f3f6;
   font-size: 12px;
   line-height: 1;
@@ -175,7 +175,10 @@
 .msg-menu-btn:hover { background: rgba(14, 16, 20, 0.9); }
 .msg-bubble:hover .msg-menu-btn,
 .msg-bubble:focus-within .msg-menu-btn { opacity: 1; }
-@media (max-width: 640px) { .msg-menu-btn { opacity: 0.78; } }
+@media (max-width: 640px) {
+  .msg-menu-btn { opacity: 0.78; top: 5px; right: 5px; width: 20px; height: 20px; }
+  .msg-bubble:has(.msg-menu-btn) { padding-right: 30px; }
+}
 
 /* Multi-select Checkbox & Flash Highlight */
 .msg-row.selected { background: rgba(45, 212, 191, 0.1); border-radius: 12px; }

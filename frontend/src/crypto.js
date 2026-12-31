@@ -108,6 +108,45 @@ export function getLocalPrivateKeys(primaryPrivateJwk = null) {
   return list;
 }
 
+export function getAllLocalKeyBundles() {
+  const seen = new Set();
+  const list = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('krcc_e2ee_')) {
+        const b = readBundle(k);
+        const x = b?.publicKeyJwk?.x;
+        if (x && b?.privateKeyJwk?.d && !seen.has(x)) {
+          seen.add(x);
+          list.push(b);
+        }
+      }
+    }
+  } catch {}
+  return list;
+}
+
+export function saveSyncedKeyVault(username, primaryBundle, historyBundles = []) {
+  if (!username) return;
+  const canonicalKey = `krcc_e2ee_${String(username).trim().toLowerCase()}`;
+  if (primaryBundle?.publicKeyJwk?.x && primaryBundle?.privateKeyJwk?.d) {
+    try {
+      localStorage.setItem(canonicalKey, JSON.stringify(primaryBundle));
+    } catch {}
+  }
+  if (Array.isArray(historyBundles)) {
+    for (const b of historyBundles) {
+      const x = b?.publicKeyJwk?.x;
+      if (x && b?.privateKeyJwk?.d) {
+        try {
+          localStorage.setItem(`krcc_e2ee_hist_${x.slice(0, 20)}`, JSON.stringify(b));
+        } catch {}
+      }
+    }
+  }
+}
+
 export async function deriveSharedKey(myPrivateKeyJwk, peerPublicKeyJwk) {
   if (!isCryptoAvailable() || !myPrivateKeyJwk || !peerPublicKeyJwk) return null;
   const priv = await window.crypto.subtle.importKey(

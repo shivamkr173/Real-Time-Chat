@@ -957,6 +957,44 @@ export default function ChatRoom({
     return () => offs.forEach((o) => o());
   }, [room, username, token, decryptDmItem, decryptRoomItem, onSwitchRoom, showToast]);
 
+  // Auto-resync missed messages, threads, rooms, groups, calls & notifications after any reconnect
+  const hasConnectedOnceRef = useRef(false);
+  useEffect(() => {
+    const offReconnect = socket.on('_connected', async () => {
+      if (!hasConnectedOnceRef.current) {
+        hasConnectedOnceRef.current = true;
+        return;
+      }
+      apiFetch('/api/dm-threads', { token }).then((r) => { if (Array.isArray(r.threads)) setDmThreads(r.threads); }).catch(() => {});
+      apiFetch('/api/rooms', { token }).then((r) => { if (Array.isArray(r.rooms)) setRoomsList(r.rooms); }).catch(() => {});
+      apiFetch('/api/groups', { token }).then((r) => { if (Array.isArray(r.groups)) setGroups(r.groups); }).catch(() => {});
+      apiFetch('/api/notifications', { token }).then((r) => {
+        if (Array.isArray(r.notifications)) setNotifications(r.notifications);
+        if (typeof r.unreadCount === 'number') setUnreadNotifs(r.unreadCount);
+      }).catch(() => {});
+      apiFetch('/api/calls', { token }).then((r) => { if (Array.isArray(r.calls)) setCallLogs(r.calls); }).catch(() => {});
+
+      const cur = activeChatRef.current;
+      if (cur?.type === 'dm' && cur.peer) {
+        try {
+          const res = await apiFetch(`/api/dm/${encodeURIComponent(cur.peer)}?limit=200`, { token });
+          const fetched = await Promise.all((res.messages || []).map((m) => decryptDmItem(m, cur.peer)));
+          setDmMessages((prev) => {
+            const existing = prev[cur.peer] || [];
+            const seen = new Set(existing.map((m) => m.id));
+            const missed = fetched.filter((m) => !seen.has(m.id));
+            if (!missed.length) return prev;
+            return {
+              ...prev,
+              [cur.peer]: [...existing, ...missed].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0)),
+            };
+          });
+        } catch {}
+      }
+    });
+    return () => offReconnect();
+  }, [decryptDmItem, token]);
+
   // Load notifications (reactions, comments, friend requests, login alerts)
   const fetchNotifications = useCallback(async () => {
     try {

@@ -3211,10 +3211,27 @@ if (fs.existsSync(FRONTEND_BUILD)) {
 }
 
 // ─────────────────────────────────────────────
-// WebSocket Server
+// WebSocket Server + Dead-Socket Heartbeat Sweep
 // ─────────────────────────────────────────────
+const WS_HEARTBEAT_MS = 25000;
+const wsHeartbeatTimer = setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (ws.isAlive === false) {
+      try { ws.terminate(); } catch {}
+      return;
+    }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  });
+}, WS_HEARTBEAT_MS);
+wss.on('close', () => clearInterval(wsHeartbeatTimer));
+
 wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
   ws.on('message', async (raw) => {
+    ws.isAlive = true;
     let data;
     try {
       data = JSON.parse(raw.toString());

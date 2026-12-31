@@ -20,20 +20,20 @@ export default function GroupChatView({
   const [showInfo, setShowInfo] = useState(false);
   const bottomRef = useRef(null);
 
-  const loadMessages = useCallback(async () => {
-    setLoading(true);
+  const loadMessages = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const res = await apiFetch(`/api/groups/${encodeURIComponent(group.id)}/messages`, { token });
       setMessages(res.messages || []);
     } catch (err) {
-      if (showToast) showToast(err.message);
+      if (!silent && showToast) showToast(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [group.id, token, showToast]);
 
   useEffect(() => {
-    loadMessages();
+    loadMessages(false);
   }, [loadMessages]);
 
   useEffect(() => {
@@ -41,8 +41,14 @@ export default function GroupChatView({
       if (d.groupId !== group.id || !d.message) return;
       setMessages((prev) => (prev.some((m) => m.id === d.message.id) ? prev : [...prev, d.message]));
     });
-    return () => off();
-  }, [group.id]);
+    const offReconnect = socket.on('_connected', () => {
+      loadMessages(true);
+    });
+    return () => {
+      off();
+      offReconnect();
+    };
+  }, [group.id, loadMessages]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });

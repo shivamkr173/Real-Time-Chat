@@ -19,6 +19,18 @@ Engineered with end-to-end encrypted private rooms, client-side encrypted direct
 
 ---
 
+## Screenshots
+
+| Home Feed & Command Palette | Admin Control Centre (Rooms & Moderation) |
+| :---: | :---: |
+| ![KRCC Home Feed](docs/screenshots/krcc_home_live.png) | ![KRCC Admin Rooms](docs/screenshots/krcc_admin_rooms_live.png) |
+
+| Two-Factor Authentication (2FA) |
+| :---: |
+| ![KRCC 2FA Settings](docs/screenshots/krcc_2fa_live.png) |
+
+---
+
 ## 60-Second Evaluator Walkthrough
 
 1. **Sign up & Password Security:** Open the live link and register with a Gmail address — notice live strong-password feedback (8+ chars, upper/lower/digit/symbol, common-weak denylist, username check) and Gmail OTP verification.

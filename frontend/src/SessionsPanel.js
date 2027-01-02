@@ -268,9 +268,15 @@ export default function SessionsPanel({
         {!razorpayEnabled && (
           <div className="ses-info-banner">
             <IcoShield size={14} />
-            <span>
-              Free call scheduling &amp; join links work right now. To accept paid INR sessions, add <code>RAZORPAY_KEY_ID</code> and <code>RAZORPAY_KEY_SECRET</code> in your server environment.
-            </span>
+            {currentUser?.role === 'admin' ? (
+              <span>
+                Admin setup: Paid sessions require <code>RAZORPAY_KEY_ID</code> and <code>RAZORPAY_KEY_SECRET</code> in your Render environment. Free call scheduling works now.
+              </span>
+            ) : (
+              <span>
+                Online payments are currently unavailable. You can still schedule free calls and share join links.
+              </span>
+            )}
           </div>
         )}
 
@@ -306,7 +312,7 @@ export default function SessionsPanel({
                     disabled={!razorpayEnabled}
                     onClick={() => handlePayWithRazorpay(joinPreview.session)}
                   >
-                    {razorpayEnabled ? `Pay ₹${joinPreview.session.priceInr} with Razorpay` : 'Razorpay keys required'}
+                    {razorpayEnabled ? `Pay ₹${joinPreview.session.priceInr} with Razorpay` : 'Payments unavailable'}
                   </button>
                 ) : (
                   <span className="ses-meta">This session is cancelled.</span>
@@ -348,7 +354,16 @@ export default function SessionsPanel({
                 </div>
                 <div>
                   <label className="ses-label">Fee in INR (0 = Free)</label>
-                  <input className="modal-input" type="number" min={0} step={1} value={priceInr} onChange={(e) => setPriceInr(e.target.value)} />
+                  <input
+                    className="modal-input"
+                    type="number"
+                    min={0}
+                    step={1}
+                    disabled={!razorpayEnabled}
+                    value={razorpayEnabled ? priceInr : 0}
+                    title={razorpayEnabled ? 'Enter 0 for a free session' : 'Online payments are currently unavailable'}
+                    onChange={(e) => setPriceInr(e.target.value)}
+                  />
                 </div>
               </div>
               <div>

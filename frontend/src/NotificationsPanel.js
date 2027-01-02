@@ -8,6 +8,7 @@ import {
   IcoLaptop,
   IcoX,
   IcoTrash,
+  IcoVideo,
 } from './Icons';
 
 function fmtRelTime(ts) {
@@ -35,6 +36,9 @@ function NotifBadge({ type }) {
   if (type === 'login') {
     return <span className="ntf-kind login"><IcoLaptop size={12} /></span>;
   }
+  if (type === 'session_invite') {
+    return <span className="ntf-kind accept"><IcoVideo size={12} /></span>;
+  }
   return <span className="ntf-kind"><IcoBell size={12} /></span>;
 }
 
@@ -51,8 +55,15 @@ export default function NotificationsPanel({
   onDeclineFriend,
   onOpenProfile,
   onOpenFeed,
+  onOpenSessions,
 }) {
   if (!open) return null;
+
+  const visibleNotifs = (notifications || []).filter((n) => {
+    if (!n) return false;
+    const msg = String(n.message || n.text || '').trim();
+    return Boolean(msg);
+  });
 
   return (
     <div className="modal-backdrop ntf-backdrop" onClick={onClose}>
@@ -69,7 +80,7 @@ export default function NotificationsPanel({
                 Mark read
               </button>
             )}
-            {notifications.length > 0 && (
+            {visibleNotifs.length > 0 && (
               <button type="button" className="f-chip icon-chip" onClick={onClearAll} title="Clear notifications">
                 <IcoTrash size={12} />
               </button>
@@ -107,43 +118,52 @@ export default function NotificationsPanel({
             </div>
           )}
 
-          {notifications.length === 0 && incomingReqs.length === 0 ? (
+          {visibleNotifs.length === 0 && incomingReqs.length === 0 ? (
             <div className="ntf-empty">
               <IcoBell size={28} />
               <p>You&apos;re all caught up.</p>
               <span>Likes, comments, friend requests, and login alerts appear here live.</span>
             </div>
           ) : (
-            notifications.map((n) => (
-              <div
-                key={n.id}
-                className={`ntf-row ${n.read ? '' : 'unread'}`}
-                onClick={() => {
-                  if (!n.read && onMarkRead) onMarkRead(n.id);
-                  if (n.type === 'react' || n.type === 'comment') {
-                    onClose();
-                    if (onOpenFeed) onOpenFeed();
-                  } else if ((n.type === 'friend_request' || n.type === 'friend_accept') && n.actor) {
-                    onClose();
-                    onOpenProfile(n.actor);
-                  }
-                }}
-              >
-                <div className="ntf-avatar-btn">
-                  {n.actorAvatar ? (
-                    <img src={n.actorAvatar} alt={n.actor} className="ntf-avatar-img" />
-                  ) : (
-                    <span className="ntf-avatar-fallback">{(n.actorName || n.actor || 'K')[0].toUpperCase()}</span>
-                  )}
-                  <NotifBadge type={n.type} />
+            visibleNotifs.map((n) => {
+              const bodyText = String(n.message || n.text || '').trim();
+              const displayMsg = n.type === 'session_invite' && n.actor && !bodyText.includes(`@${n.actor}`)
+                ? `@${n.actor} ${bodyText}`
+                : bodyText;
+              return (
+                <div
+                  key={n.id}
+                  className={`ntf-row ${n.read ? '' : 'unread'}`}
+                  onClick={() => {
+                    if (!n.read && onMarkRead) onMarkRead(n.id);
+                    if (n.type === 'react' || n.type === 'comment') {
+                      onClose();
+                      if (onOpenFeed) onOpenFeed();
+                    } else if (n.type === 'session_invite') {
+                      onClose();
+                      if (onOpenSessions) onOpenSessions(n.targetId || null);
+                    } else if ((n.type === 'friend_request' || n.type === 'friend_accept') && n.actor) {
+                      onClose();
+                      onOpenProfile(n.actor);
+                    }
+                  }}
+                >
+                  <div className="ntf-avatar-btn">
+                    {n.actorAvatar ? (
+                      <img src={n.actorAvatar} alt={n.actor} className="ntf-avatar-img" />
+                    ) : (
+                      <span className="ntf-avatar-fallback">{(n.actorName || n.actor || 'K')[0].toUpperCase()}</span>
+                    )}
+                    <NotifBadge type={n.type} />
+                  </div>
+                  <div className="ntf-body">
+                    <div className="ntf-msg">{displayMsg}</div>
+                    <div className="ntf-time">{fmtRelTime(n.createdAt)}</div>
+                  </div>
+                  {!n.read && <span className="ntf-unread-dot" />}
                 </div>
-                <div className="ntf-body">
-                  <div className="ntf-msg">{n.message}</div>
-                  <div className="ntf-time">{fmtRelTime(n.createdAt)}</div>
-                </div>
-                {!n.read && <span className="ntf-unread-dot" />}
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

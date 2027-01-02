@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { apiFetch } from './api';
 import { ensureKeyPair } from './crypto';
 import KrccLogo from './KrccLogo';
+import { validatePassword, PasswordStrengthHint } from './passwordPolicy';
 import './Login.css';
 
 const GENDERS = ['Male', 'Female', 'Other', 'Prefer not to say'];
@@ -31,8 +32,11 @@ export default function CompleteProfile({ token, user, room, onComplete, onLogou
     }
     if (!dob) return setError('Please select your Date of Birth.');
     if (!gender) return setError('Please select your gender.');
-    if (password && password.length < 6) return setError('Password must be at least 6 characters.');
-    if (password && password !== confirmPassword) return setError('Passwords do not match.');
+    if (password) {
+      const pwErr = validatePassword(password, cleanUser);
+      if (pwErr) return setError(pwErr);
+      if (password !== confirmPassword) return setError('Passwords do not match.');
+    }
 
     setError('');
     setSaving(true);
@@ -160,7 +164,7 @@ export default function CompleteProfile({ token, user, room, onComplete, onLogou
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Min 6 chars"
+                placeholder="Min 8 chars, strong"
               />
             </div>
             <div className="field-group">
@@ -174,6 +178,7 @@ export default function CompleteProfile({ token, user, room, onComplete, onLogou
               />
             </div>
           </div>
+          {password && <PasswordStrengthHint password={password} username={username} />}
         </div>
 
         {error && <div className="field-error">{error}</div>}

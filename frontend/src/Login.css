@@ -481,3 +481,13 @@
   .field-row-2 { grid-template-columns: 1fr; }
   .field-input { font-size: 16px; } /* prevents iOS zoom */
 }
+
+/* ── Password Strength Meter ── */
+.pw-meter { display: flex; flex-direction: column; gap: 5px; }
+.pw-meter-bar { height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.pw-meter-fill { height: 100%; border-radius: 999px; transition: width 0.2s ease, background 0.2s ease; }
+.pw-meter-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.pw-meter-lbl { font-size: 11px; font-weight: 700; }
+.pw-meter-chips { display: flex; gap: 5px; flex-wrap: wrap; }
+.pw-chip { font-size: 10px; color: #64748b; }
+.pw-chip.ok { color: #34d399; font-weight: 600; }

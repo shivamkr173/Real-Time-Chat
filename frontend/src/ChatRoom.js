@@ -20,6 +20,7 @@ import ChatInfoDrawer from './ChatInfoDrawer';
 import LegalModal from './LegalModal';
 import ReportModal from './ReportModal';
 import SessionsPanel from './SessionsPanel';
+import { validatePassword } from './passwordPolicy';
 import {
   IcoLock,
   IcoUsers,
@@ -562,6 +563,7 @@ export default function ChatRoom({
   const [roomsList, setRoomsList] = useState(initialRooms || []);
   const [blockedWords, setBlockedWords] = useState(initialBlockedWords || []);
   const [showSessions, setShowSessions] = useState(Boolean(initialJoinCode));
+  const [notifJoinCode, setNotifJoinCode] = useState(null);
   const [disappearingSec, setDisappearingSec] = useState(0);
   const storageConfiguredRef = useRef(false);
 
@@ -2307,7 +2309,8 @@ export default function ChatRoom({
     setPassErr('');
     setPassMsg('');
     if (!curPass || !newPass) return setPassErr('Fill in both current and new password.');
-    if (newPass.length < 6) return setPassErr('New password must be at least 6 characters.');
+    const pwErr = validatePassword(newPass, username);
+    if (pwErr) return setPassErr(pwErr);
     if (newPass !== confirmNewPass) return setPassErr('New passwords do not match.');
     setSavingPass(true);
     try {
@@ -2474,10 +2477,14 @@ export default function ChatRoom({
 
   const totalUnreadDms = Object.values(unreadDms).reduce((a, b) => a + b, 0);
   const totalNotifBadge = Math.max(unreadNotifs, incomingReqs.length);
-  const showActiveConversation = inConversation || (mainTab === 'messages' || mainTab === 'rooms');
+  const hasSelectedDm = activeChat.type === 'dm' && Boolean(activeChat.peer);
+  const showActiveConversation =
+    inConversation ||
+    (mainTab === 'rooms' && activeChat.type === 'room') ||
+    (mainTab === 'messages' && hasSelectedDm);
 
   return (
-    <div className="chatroom">
+    <div className="chatroom notranslate" translate="no">
       <GroupCallOverlay
         myUsername={username}
         friends={friends}
@@ -2617,10 +2624,13 @@ export default function ChatRoom({
           token={token}
           currentUser={currentUser}
           friends={friends}
-          initialJoinCode={initialJoinCode}
-          onClearJoinCode={onClearJoinCode}
+          initialJoinCode={notifJoinCode || initialJoinCode}
+          onClearJoinCode={() => {
+            setNotifJoinCode(null);
+            if (onClearJoinCode) onClearJoinCode();
+          }}
           onStartCallWithPeer={(peer, mode) => startCall(peer, mode)}
-          onClose={() => setShowSessions(false)}
+          onClose={() => { setNotifJoinCode(null); setShowSessions(false); }}
           showToast={showToast}
         />
       )}
@@ -2736,6 +2746,10 @@ export default function ChatRoom({
         onDeclineFriend={rejectFriendRequest}
         onOpenProfile={openUserProfile}
         onOpenFeed={() => goToTab('home')}
+        onOpenSessions={(code) => {
+          if (code) setNotifJoinCode(code);
+          setShowSessions(true);
+        }}
       />
 
       {/* New Room Modal */}
@@ -3131,25 +3145,25 @@ export default function ChatRoom({
                   </div>
                 </>
               ) : mainTab === 'home' ? (
-                <div className="room-info">
+                <div key="hdr-home" className="room-info">
                   <KrccLogo size={26} />
                   <span className="ig-wordmark">KRCC</span>
                   <span className="ig-wordmark-sub">Feed</span>
                 </div>
               ) : mainTab === 'messages' ? (
-                <div className="room-info">
+                <div key="hdr-messages" className="room-info">
                   <span className="room-name">Messages</span>
                 </div>
               ) : mainTab === 'rooms' ? (
-                <div className="room-info">
+                <div key="hdr-rooms" className="room-info">
                   <span className="room-name">Chatrooms</span>
                 </div>
               ) : mainTab === 'search' ? (
-                <div className="room-info">
+                <div key="hdr-search" className="room-info">
                   <span className="room-name">Search</span>
                 </div>
               ) : (
-                <div className="room-info">
+                <div key="hdr-profile" className="room-info">
                   <span className="room-name">@{username}</span>
                 </div>
               )}
@@ -3369,6 +3383,7 @@ export default function ChatRoom({
             {/* SLIDE 1: HOME (Posts & Highlights Feed) */}
             {mainTab === 'home' && !inConversation && (
               <PostsPanel
+                key="pane-home"
                 token={token}
                 currentUser={currentUser}
                 onUserUpdate={onUserUpdate}
@@ -3380,6 +3395,7 @@ export default function ChatRoom({
             {/* SLIDE 4: SEARCH (with Persistent Search History) */}
             {mainTab === 'search' && !inConversation && (
               <SearchPage
+                key="pane-search"
                 token={token}
                 onOpenProfile={openUserProfile}
                 onSendRequest={sendFriendRequest}
@@ -3391,6 +3407,7 @@ export default function ChatRoom({
             {/* SLIDE 5: PROFILE (Posts + Account Settings) */}
             {mainTab === 'profile' && !inConversation && (
               <ProfilePage
+                key="pane-profile"
                 token={token}
                 currentUser={currentUser}
                 onUserUpdate={onUserUpdate}
@@ -3447,7 +3464,7 @@ export default function ChatRoom({
 
             {/* SLIDE 2: MESSAGES (Chats + Calls folders) */}
             {mainTab === 'messages' && (
-              <aside className={`list-pane ${inConversation ? 'hide-on-mobile' : ''}`}>
+              <aside key="pane-messages" className={`list-pane ${inConversation ? 'hide-on-mobile' : ''}`}>
                 <div className="folder-tabs">
                   <button
                     type="button"
@@ -3652,7 +3669,7 @@ export default function ChatRoom({
 
             {/* SLIDE 3: CHATROOMS */}
             {mainTab === 'rooms' && (
-              <aside className={`list-pane ${inConversation ? 'hide-on-mobile' : ''}`}>
+              <aside key="pane-rooms" className={`list-pane ${inConversation ? 'hide-on-mobile' : ''}`}>
                 <div className="sidebar-scroll">
                   <div className="sidebar-title-row">
                     <span className="sidebar-title">All Rooms ({roomsList.length})</span>
@@ -3775,9 +3792,40 @@ export default function ChatRoom({
               </aside>
             )}
 
+            {/* EMPTY STATE (Desktop split view when no chat or room is selected) */}
+            {!showActiveConversation && mainTab === 'messages' && !activeGroup && (
+              <main key="pane-msgs-empty" className="msgs-empty-state hide-on-mobile">
+                <div className="msgs-empty-icon"><IcoMessage size={30} /></div>
+                <h3>Your Messages</h3>
+                <p>Select a conversation or friend from the list to view encrypted messages, or start a new chat.</p>
+                <div className="msgs-empty-actions">
+                  <button type="button" className="btn-sm cyan icon-chip" onClick={() => goToTab('search')}>
+                    <IcoSearch size={13} /> Find Friends
+                  </button>
+                  <button type="button" className="btn-sm icon-chip" onClick={() => setShowSessions(true)}>
+                    <IcoVideo size={13} /> Scheduled Calls
+                  </button>
+                </div>
+              </main>
+            )}
+
+            {!showActiveConversation && mainTab === 'rooms' && !activeGroup && (
+              <main key="pane-rooms-empty" className="msgs-empty-state hide-on-mobile">
+                <div className="msgs-empty-icon"><IcoHash size={30} /></div>
+                <h3>Choose a Chatroom</h3>
+                <p>Pick a public or private chatroom from the list on the left to join the conversation.</p>
+                <div className="msgs-empty-actions">
+                  <button type="button" className="btn-sm cyan icon-chip" onClick={() => setShowNewRoom(true)}>
+                    <IcoHash size={13} /> Create Room
+                  </button>
+                </div>
+              </main>
+            )}
+
             {/* ACTIVE CONVERSATION PANE (Full-screen on mobile when inConversation; split view on desktop) */}
             {showActiveConversation && (
               <main
+                key="pane-conversation"
                 ref={messagesScrollRef}
                 className={`chat-messages ${!inConversation ? 'hide-on-mobile' : ''}`}
                 style={getChatBackgroundStyle(chatThemePrefs)}

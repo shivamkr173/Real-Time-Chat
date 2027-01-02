@@ -244,11 +244,40 @@ function filterProfanity(text) {
   return { text: result, filtered };
 }
 
+const COMMON_WEAK_PASSWORDS = new Set([
+  'qwerty', 'qwerty1', 'qwerty123', 'qwertyui', 'qwertyuiop',
+  'password', 'password1', 'password123', 'passw0rd', 'pass1234',
+  '123456', '1234567', '12345678', '123456789', '1234567890',
+  'abc123', 'abc12345', 'abcdef12', 'letmein', 'welcome', 'welcome1',
+  'admin', 'admin123', 'iloveyou', 'monkey', 'dragon', 'sunshine',
+  'master', 'shadow', 'football', 'baseball', 'test1234', 'india123',
+]);
+
+function validatePassword(password, username = '') {
+  const pw = String(password || '');
+  if (!pw || pw.length < 8) return 'Password must be at least 8 characters long.';
+  const lower = pw.toLowerCase();
+  const compact = lower.replace(/[^a-z0-9]/g, '');
+  if (COMMON_WEAK_PASSWORDS.has(lower) || COMMON_WEAK_PASSWORDS.has(compact)) {
+    return 'This password is too common. Please choose a stronger password.';
+  }
+  const userLower = String(username || '').trim().toLowerCase();
+  if (userLower.length >= 3 && lower.includes(userLower)) {
+    return 'Password must not contain your username.';
+  }
+  if (!/[A-Z]/.test(pw)) return 'Password must include at least one uppercase letter (A–Z).';
+  if (!/[a-z]/.test(pw)) return 'Password must include at least one lowercase letter (a–z).';
+  if (!/[0-9]/.test(pw)) return 'Password must include at least one number (0–9).';
+  if (!/[^A-Za-z0-9]/.test(pw)) return 'Password must include at least one special character (e.g. !@#$%).';
+  return null;
+}
+
 module.exports = {
   getDb,
   saveDb,
   hashPassword,
   verifyPassword,
+  validatePassword,
   generateOtp,
   generateResetToken,
   hashOtp,

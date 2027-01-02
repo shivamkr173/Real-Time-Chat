@@ -37,6 +37,7 @@ import {
   isIosDevice,
   isStandalonePwa,
 } from './pwa';
+import { PasswordStrengthHint } from './passwordPolicy';
 
 export default function SettingsView({
   initialSection = 'menu',
@@ -1019,7 +1020,8 @@ export default function SettingsView({
               <label className="field-label">Current Password</label>
               <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={curPass} onChange={(e) => setCurPass(e.target.value)} placeholder="Current password" />
               <label className="field-label">New Password</label>
-              <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="Min 6 characters" />
+              <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="8+ chars, A–Z, a–z, 0–9, !@#" />
+              <PasswordStrengthHint password={newPass} username={currentUser?.username} />
               <label className="field-label">Re-enter New Password</label>
               <input type="password" className="modal-input" style={{ marginBottom: 0 }} value={confirmNewPass} onChange={(e) => setConfirmNewPass(e.target.value)} placeholder="Confirm new password" />
               {passErr && <p className="field-error">{passErr}</p>}
@@ -1131,7 +1133,9 @@ export default function SettingsView({
               )}
               {pushServerEnabled === false && (
                 <div style={{ fontSize: 12, color: '#fbbf24', background: 'rgba(251,191,36,0.08)', border: '1px solid rgba(251,191,36,0.25)', padding: '9px 12px', borderRadius: 10 }}>
-                  Server VAPID keys are not configured yet. Add <code>VAPID_PUBLIC_KEY</code> and <code>VAPID_PRIVATE_KEY</code> in Render environment variables to activate live Web Push delivery.
+                  {currentUser?.role === 'admin'
+                    ? <>Admin setup: Add <code>VAPID_PUBLIC_KEY</code> and <code>VAPID_PRIVATE_KEY</code> in Render environment variables to enable live Web Push delivery.</>
+                    : 'Push notifications are currently unavailable on this server.'}
                 </div>
               )}
               {pushError && (

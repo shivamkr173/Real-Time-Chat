@@ -15,6 +15,7 @@ import {
   IcoSliders,
 } from './Icons';
 import { useBranding } from './branding';
+import { validatePassword } from './passwordPolicy';
 import './AdminPanel.css';
 
 export default function AdminPanel({ token, currentUser, onBackToChat, onLogout }) {
@@ -180,6 +181,11 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
 
   const handleAddMember = async (e) => {
     e.preventDefault();
+    const pwErr = validatePassword(addUser.password, addUser.username);
+    if (pwErr) {
+      setError(pwErr);
+      return;
+    }
     setAddingUser(true);
     setError('');
     try {
@@ -445,7 +451,7 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                   <input className="admin-input" style={{ minWidth: 130 }} required placeholder="username" value={addUser.username} onChange={(e) => setAddUser((p) => ({ ...p, username: e.target.value }))} />
                   <input className="admin-input" style={{ minWidth: 130 }} placeholder="Full name" value={addUser.name} onChange={(e) => setAddUser((p) => ({ ...p, name: e.target.value }))} />
                   <input className="admin-input" style={{ minWidth: 180 }} type="email" required placeholder="member@email.com" value={addUser.email} onChange={(e) => setAddUser((p) => ({ ...p, email: e.target.value }))} />
-                  <input className="admin-input" style={{ minWidth: 130 }} type="password" required minLength={6} placeholder="Temp password" value={addUser.password} onChange={(e) => setAddUser((p) => ({ ...p, password: e.target.value }))} />
+                  <input className="admin-input" style={{ minWidth: 170 }} type="password" required minLength={8} placeholder="Strong password (8+ chars)" value={addUser.password} onChange={(e) => setAddUser((p) => ({ ...p, password: e.target.value }))} />
                   <select className="admin-input select-sm" value={addUser.role} onChange={(e) => setAddUser((p) => ({ ...p, role: e.target.value }))}>
                     <option value="user">Member</option>
                     <option value="admin">Admin</option>

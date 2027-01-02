@@ -106,21 +106,38 @@ class ErrorBoundary extends React.Component {
           <p style={{ color: '#949eb0', maxWidth: 420, margin: 0, fontSize: 13.5, lineHeight: 1.5 }}>
             {String(this.state.error?.message || this.state.error)}
           </p>
-          <button
-            onClick={() => window.location.reload()}
-            style={{
-              background: 'linear-gradient(135deg, #2dd4bf 0%, #14b8a6 100%)',
-              color: '#06211e',
-              border: 'none',
-              padding: '10px 22px',
-              borderRadius: 11,
-              fontWeight: 700,
-              cursor: 'pointer',
-              fontFamily: "'Plus Jakarta Sans', sans-serif",
-            }}
-          >
-            Reload App
-          </button>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
+            <button
+              onClick={() => this.setState({ error: null })}
+              style={{
+                background: 'rgba(255,255,255,0.08)',
+                color: '#f1f3f6',
+                border: '1px solid rgba(255,255,255,0.16)',
+                padding: '10px 20px',
+                borderRadius: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+                fontFamily: "'Plus Jakarta Sans', sans-serif",
+              }}
+            >
+              Try Again
+            </button>
+            <button
+              onClick={() => window.location.reload()}
+              style={{
+                background: 'linear-gradient(135deg, #2dd4bf 0%, #14b8a6 100%)',
+                color: '#06211e',
+                border: 'none',
+                padding: '10px 22px',
+                borderRadius: 11,
+                fontWeight: 700,
+                cursor: 'pointer',
+                fontFamily: "'Plus Jakarta Sans', sans-serif",
+              }}
+            >
+              Reload App
+            </button>
+          </div>
         </div>
       );
     }

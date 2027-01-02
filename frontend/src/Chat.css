@@ -2844,10 +2844,16 @@
 }
 .bnav-avatar.active { border-color: var(--text, #f1f3f6); }
 
+/* ── Strict Mutual Exclusion: Desktop Rail vs Mobile Bottom Bar ── */
+@media (min-width: 769px) {
+  .nav-rail { display: flex !important; }
+  .bottom-nav { display: none !important; }
+}
+
 /* ── Mobile Breakpoint (<= 768px): Native Instagram feel ── */
 @media (max-width: 768px) {
-  .nav-rail { display: none; }
-  .bottom-nav { display: flex; }
+  .nav-rail { display: none !important; }
+  .bottom-nav { display: flex !important; }
   .mobile-back-btn { display: inline-flex !important; }
   .hide-on-mobile { display: none !important; }
   .list-pane {
@@ -5414,4 +5420,59 @@
 .sessions-cta-txt small { font-size: 11.2px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sessions-cta-arrow { font-size: 20px; line-height: 1; color: var(--brand-primary, #2dd4bf); padding-right: 2px; }
 
+/* ── Messages Empty State (desktop split view when no DM is chosen) ── */
+.msgs-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 32px 24px;
+  gap: 10px;
+  background: var(--bg-app, #0e1014);
+  color: var(--text-muted, #949eb0);
+}
+.msgs-empty-icon {
+  width: 64px;
+  height: 64px;
+  border-radius: 18px;
+  background: rgba(var(--brand-primary-rgb, 45, 212, 191), 0.12);
+  border: 1px solid rgba(var(--brand-primary-rgb, 45, 212, 191), 0.25);
+  color: var(--brand-primary, #2dd4bf);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 4px;
+}
+.msgs-empty-state h3 {
+  margin: 0;
+  font-family: var(--font-head, 'Plus Jakarta Sans', sans-serif);
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--text, #f1f3f6);
+}
+.msgs-empty-state p {
+  margin: 0;
+  max-width: 340px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-muted, #949eb0);
+}
+.msgs-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 8px;
+}
 
+/* ── Password Strength Meter (for SettingsView inside ChatRoom) ── */
+.pw-meter { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
+.pw-meter-bar { height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.pw-meter-fill { height: 100%; border-radius: 999px; transition: width 0.2s ease, background 0.2s ease; }
+.pw-meter-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.pw-meter-lbl { font-size: 11px; font-weight: 700; }
+.pw-meter-chips { display: flex; gap: 5px; flex-wrap: wrap; }
+.pw-chip { font-size: 10px; color: #64748b; }
+.pw-chip.ok { color: #34d399; font-weight: 600; }

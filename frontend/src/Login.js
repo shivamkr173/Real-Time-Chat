@@ -6,6 +6,7 @@ import { IcoLock } from './Icons';
 import KrccLogo from './KrccLogo';
 import LegalModal from './LegalModal';
 import { useBranding } from './branding';
+import { validatePassword, PasswordStrengthHint } from './passwordPolicy';
 import './Login.css';
 
 const PRESET_ROOMS = ['general', 'dev-talk', 'design', 'gaming', 'random'];
@@ -284,7 +285,8 @@ export default function Login({ onLogin }) {
     }
     if (!dob) return setError('Please select your Date of Birth.');
     if (!gender) return setError('Please select your gender.');
-    if (!password || password.length < 6) return setError('Password must be at least 6 characters.');
+    const pwErr = validatePassword(password, username);
+    if (pwErr) return setError(pwErr);
     if (password !== confirmPassword) return setError('Passwords do not match.');
 
     setError('');
@@ -395,7 +397,8 @@ export default function Login({ onLogin }) {
 
   const handleResetPassword = async () => {
     if (!resetToken && !otp.trim()) return setError('Enter the 6-digit OTP.');
-    if (!newPassword || newPassword.length < 6) return setError('New password must be at least 6 characters.');
+    const resetPwErr = validatePassword(newPassword);
+    if (resetPwErr) return setError(resetPwErr);
     if (newPassword !== confirmNewPassword) return setError('Passwords do not match.');
 
     setError('');
@@ -666,7 +669,7 @@ export default function Login({ onLogin }) {
                   <input
                     className="field-input"
                     type={showPass ? 'text' : 'password'}
-                    placeholder="Min 6 chars"
+                    placeholder="Min 8 chars, strong"
                     value={password}
                     onChange={(e) => { setPassword(e.target.value); setError(''); }}
                   />
@@ -683,6 +686,7 @@ export default function Login({ onLogin }) {
                   />
                 </div>
               </div>
+              <PasswordStrengthHint password={password} username={username} />
 
               <label className="chk-inline">
                 <input type="checkbox" checked={showPass} onChange={(e) => setShowPass(e.target.checked)} />
@@ -769,7 +773,7 @@ export default function Login({ onLogin }) {
                   <input
                     className="field-input"
                     type="password"
-                    placeholder="Min 6 chars"
+                    placeholder="Min 8 chars, strong"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                   />
@@ -786,6 +790,7 @@ export default function Login({ onLogin }) {
                   />
                 </div>
               </div>
+              <PasswordStrengthHint password={newPassword} username={username} />
               <button type="button" className="link-mini-btn" onClick={() => { setMode('login'); setError(''); setInfo(''); }}>
                 ← Back to Sign In
               </button>
@@ -831,7 +836,7 @@ export default function Login({ onLogin }) {
                 <button
                   type="button"
                   className="google-fallback-btn"
-                  onClick={() => setError('Google Sign-In is ready! Add GOOGLE_CLIENT_ID in Render Environment to activate it.')}
+                  onClick={() => setError('Google Sign-In is currently unavailable. Please sign in with your Gmail and password.')}
                 >
                   <svg width="17" height="17" viewBox="0 0 48 48">
                     <path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.6-.4-3.9z" />

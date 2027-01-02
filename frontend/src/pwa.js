@@ -84,7 +84,7 @@ export async function subscribeWebPush(token) {
   }
   const cfg = await apiFetch('/api/push/config');
   if (!cfg?.enabled || !cfg?.publicKey) {
-    throw new Error('Web Push is not enabled on the server yet. Add VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in Render environment variables.');
+    throw new Error('Push notifications are currently unavailable on this server.');
   }
   const perm = await Notification.requestPermission();
   if (perm !== 'granted') {

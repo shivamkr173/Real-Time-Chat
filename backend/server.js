@@ -681,8 +681,9 @@ app.post('/api/auth/register', async (req, res) => {
     if (!cleanGender) {
       return res.status(400).json({ error: 'Please select your gender.' });
     }
-    if (!password || password.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    const pwErr = store.validatePassword(password, cleanUser);
+    if (pwErr) {
+      return res.status(400).json({ error: pwErr });
     }
     if (password !== confirmPassword) {
       return res.status(400).json({ error: 'Password and re-entered password do not match.' });
@@ -873,7 +874,7 @@ app.post('/api/auth/google', async (req, res) => {
     const clientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
     if (!clientId) {
       return res.status(503).json({
-        error: 'Google Sign-In is not configured yet. Add GOOGLE_CLIENT_ID in Render Environment.',
+        error: 'Google Sign-In is currently unavailable. Please sign in with your Gmail and password.',
       });
     }
     const { credential, publicKey } = req.body || {};
@@ -984,7 +985,8 @@ app.post('/api/auth/complete-profile', requireAuth, async (req, res) => {
     if (publicKey) patch.publicKey = publicKey;
 
     if (password) {
-      if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      const pwErr = store.validatePassword(password, cleanUser);
+      if (pwErr) return res.status(400).json({ error: pwErr });
       if (password !== confirmPassword) return res.status(400).json({ error: 'Passwords do not match.' });
       const { salt, hash } = store.hashPassword(password);
       patch.salt = salt;
@@ -1338,8 +1340,9 @@ app.post('/api/auth/reset-password', async (req, res) => {
     if (!cleanEmail || (!otp && !resetToken) || !newPassword) {
       return res.status(400).json({ error: 'Email, OTP or reset link token, and new password are required.' });
     }
-    if (newPassword.length < 6) {
-      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    const resetPwErr = store.validatePassword(newPassword);
+    if (resetPwErr) {
+      return res.status(400).json({ error: resetPwErr });
     }
     if (confirmPassword !== undefined && newPassword !== confirmPassword) {
       return res.status(400).json({ error: 'Passwords do not match.' });
@@ -1408,8 +1411,9 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
     if (!currentPassword || !newPassword) {
       return res.status(400).json({ error: 'Current password and new password are required.' });
     }
-    if (newPassword.length < 6) {
-      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    const chPwErr = store.validatePassword(newPassword, req.user.username);
+    if (chPwErr) {
+      return res.status(400).json({ error: chPwErr });
     }
     if (newPassword !== confirmPassword) {
       return res.status(400).json({ error: 'New password and re-entered password do not match.' });
@@ -3178,8 +3182,11 @@ app.post('/api/push/unsubscribe', requireAuth, async (req, res) => {
 
 app.post('/api/push/test', requireAuth, async (req, res) => {
   if (!push.isConfigured()) {
+    const isAdmin = req.user?.role === 'admin';
     return res.status(503).json({
-      error: 'Web Push is not configured yet. Add VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in your server environment.',
+      error: isAdmin
+        ? 'Admin setup: Add VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in your server environment.'
+        : 'Push notifications are currently unavailable on this server.',
     });
   }
   const user = await db.findUser(req.user.username);
@@ -3350,6 +3357,13 @@ app.post('/api/sessions', requireAuth, async (req, res) => {
     return res.status(404).json({ error: `User @${cleanGuest} was not found.` });
   }
   const price = Math.max(0, Math.round(Number(priceInr || 0)));
+  if (price > 0 && !razorpay.isConfigured()) {
+    return res.status(503).json({
+      error: req.user.role === 'admin'
+        ? 'Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Render environment variables before creating paid sessions.'
+        : 'Online payments are currently unavailable. Please schedule a free session instead.',
+    });
+  }
   const joinCode = Math.random().toString(36).slice(2, 10).toUpperCase();
   const session = await db.createScheduledSession({
     title: cleanTitle,
@@ -3364,13 +3378,22 @@ app.post('/api/sessions', requireAuth, async (req, res) => {
   });
   await db.addAuditLog('SESSION_SCHEDULED', req.user.username, session.id, `${cleanTitle} (₹${price})`);
   if (cleanGuest) {
-    await db.createNotification({
+    const inviteMsg = `@${req.user.username} invited you to "${cleanTitle}" (${new Date(startMs).toLocaleString('en-GB')})`;
+    const notification = await db.createNotification({
       recipient: cleanGuest,
       actor: req.user.username,
+      actorName: req.user.name || req.user.username,
       type: 'session_invite',
-      text: `invited you to "${cleanTitle}" (${new Date(startMs).toLocaleString('en-GB')})`,
+      message: inviteMsg,
       targetId: session.joinCode,
     });
+    if (notification) {
+      sendToUsername(cleanGuest, {
+        type: 'NOTIFICATION',
+        notification,
+        unreadCount: await db.countUnreadNotifications(cleanGuest),
+      });
+    }
     notifyUserPush(cleanGuest, {
       title: 'Scheduled Call Invite',
       body: `@${req.user.username} scheduled "${cleanTitle}"${price > 0 ? ` · ₹${price}` : ''}`,
@@ -3405,8 +3428,11 @@ app.post('/api/sessions/:id/razorpay/order', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'This session has already been paid for.' });
   }
   if (!razorpay.isConfigured()) {
+    const isAdmin = req.user?.role === 'admin';
     return res.status(503).json({
-      error: 'Razorpay is not configured yet. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Render environment variables.',
+      error: isAdmin
+        ? 'Admin setup: Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Render environment variables.'
+        : 'Online payments are currently unavailable. Please contact the session host.',
     });
   }
   try {
@@ -3492,7 +3518,8 @@ app.post('/api/admin/users', requireAuth, requireAdmin, async (req, res) => {
   const cleanEmail = String(email || '').trim().toLowerCase();
   if (!cleanUser || cleanUser.length < 3) return res.status(400).json({ error: 'Username must be at least 3 characters.' });
   if (!cleanEmail || !cleanEmail.includes('@')) return res.status(400).json({ error: 'A valid email address is required.' });
-  if (!password || String(password).length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  const pwErr = store.validatePassword(password, cleanUser);
+  if (pwErr) return res.status(400).json({ error: pwErr });
   if (await db.findUserCI(cleanUser)) return res.status(409).json({ error: 'Username already exists.' });
   if (await db.findUserByEmail(cleanEmail)) return res.status(409).json({ error: 'Email already registered.' });
 

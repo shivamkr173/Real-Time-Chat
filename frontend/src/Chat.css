@@ -5367,4 +5367,51 @@
   .ses-grid-2, .ses-grid-3 { grid-template-columns: 1fr; }
 }
 
+/* ── Mobile-friendly Scheduled Calls CTA inside Calls tab ── */
+.calls-tab-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.sessions-cta-btn {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin: 10px 12px 6px;
+  padding: 11px 12px;
+  border-radius: 13px;
+  border: 1px solid rgba(var(--brand-primary-rgb, 45, 212, 191), 0.35);
+  background: rgba(var(--brand-primary-rgb, 45, 212, 191), 0.09);
+  color: #f1f5f9;
+  text-align: left;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.12s ease, background 0.15s ease;
+}
+.sessions-cta-btn:active { transform: scale(0.985); }
+.sessions-cta-btn:hover { background: rgba(var(--brand-primary-rgb, 45, 212, 191), 0.15); }
+.sessions-cta-ico {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: rgba(var(--brand-primary-rgb, 45, 212, 191), 0.2);
+  color: var(--brand-primary, #2dd4bf);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.sessions-cta-txt {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.sessions-cta-txt strong { font-size: 13px; font-weight: 700; color: #f8fafc; }
+.sessions-cta-txt small { font-size: 11.2px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sessions-cta-arrow { font-size: 20px; line-height: 1; color: var(--brand-primary, #2dd4bf); padding-right: 2px; }
+
 

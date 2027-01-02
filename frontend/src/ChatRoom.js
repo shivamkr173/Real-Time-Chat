@@ -3478,16 +3478,30 @@ export default function ChatRoom({
                 </div>
 
                 {msgFolder === 'calls' ? (
-                  <CallsHistoryTab
-                    calls={callLogs}
-                    myUsername={username}
-                    friends={friends}
-                    onCallBack={(target, type) => startCall(target, type)}
-                    onDeleteOne={deleteOneCallLog}
-                    onClearAll={clearCallHistory}
-                    onOpenProfile={openUserProfile}
-                    onOpenAddFriend={() => goToTab('search')}
-                  />
+                  <div className="calls-tab-wrap">
+                    <button
+                      type="button"
+                      className="sessions-cta-btn"
+                      onClick={() => setShowSessions(true)}
+                    >
+                      <span className="sessions-cta-ico"><IcoVideo size={16} /></span>
+                      <span className="sessions-cta-txt">
+                        <strong>Scheduled Calls &amp; Join Links</strong>
+                        <small>Create link, enter code, or book paid 1:1 session</small>
+                      </span>
+                      <span className="sessions-cta-arrow">›</span>
+                    </button>
+                    <CallsHistoryTab
+                      calls={callLogs}
+                      myUsername={username}
+                      friends={friends}
+                      onCallBack={(target, type) => startCall(target, type)}
+                      onDeleteOne={deleteOneCallLog}
+                      onClearAll={clearCallHistory}
+                      onOpenProfile={openUserProfile}
+                      onOpenAddFriend={() => goToTab('search')}
+                    />
+                  </div>
                 ) : msgFolder === 'capsules' ? (
                   <CapsulesPanel
                     token={token}

@@ -24,6 +24,7 @@ import {
   IcoPlus,
   IcoX,
   IcoCheck,
+  IcoFile,
 } from './Icons';
 
 export default function SettingsView({
@@ -68,6 +69,7 @@ export default function SettingsView({
   handleSaveEmailPrefs,
   onOpenProfile,
   onOpenAdmin,
+  onOpenLegal,
   onLogout,
   showToast,
 }) {
@@ -440,6 +442,12 @@ export default function SettingsView({
               {currentUser?.role === 'admin' && (
                 <SettingsRow icon={IcoShield} label="Admin Control Centre" onClick={onOpenAdmin} />
               )}
+              {onOpenLegal && (
+                <>
+                  <SettingsRow icon={IcoShield} label="Privacy Policy" onClick={() => onOpenLegal('privacy')} />
+                  <SettingsRow icon={IcoFile} label="Terms of Service" onClick={() => onOpenLegal('terms')} />
+                </>
+              )}
               <SettingsRow icon={IcoLogOut} label="Log out" danger onClick={onLogout} />
             </div>
           </div>
@@ -765,7 +773,7 @@ export default function SettingsView({
             </div>
 
             <div className="e2ee-key-box" style={{ marginBottom: 12 }}>
-              <span className="icon-chip"><IcoKey size={13} /> E2EE Identity Key:</span>
+              <span className="icon-chip"><IcoKey size={13} /> DM Identity Key (vault-synced):</span>
               <code>{keyBundle?.publicKeyJwk?.x ? `${keyBundle.publicKeyJwk.x.slice(0, 18)}...` : 'Active'}</code>
             </div>
 

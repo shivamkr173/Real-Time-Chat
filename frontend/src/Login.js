@@ -4,6 +4,7 @@ import { apiFetch } from './api';
 import { ensureKeyPair } from './crypto';
 import { IcoLock } from './Icons';
 import KrccLogo from './KrccLogo';
+import LegalModal from './LegalModal';
 import './Login.css';
 
 const PRESET_ROOMS = ['general', 'dev-talk', 'design', 'gaming', 'random'];
@@ -48,8 +49,20 @@ export default function Login({ onLogin }) {
 
   // Google Identity Services
   const [googleClientId, setGoogleClientId] = useState('');
+  const [legalTab, setLegalTab] = useState(null);
   const googleBtnRef = useRef(null);
   const activeRoomRef = useRef('general');
+
+  useEffect(() => {
+    const syncHash = () => {
+      const h = (window.location.hash || '').toLowerCase();
+      if (h === '#privacy') setLegalTab('privacy');
+      else if (h === '#terms') setLegalTab('terms');
+    };
+    syncHash();
+    window.addEventListener('hashchange', syncHash);
+    return () => window.removeEventListener('hashchange', syncHash);
+  }, []);
 
   useEffect(() => {
     const off1 = socket.on('_connected', () => setConnected(true));
@@ -445,7 +458,7 @@ export default function Login({ onLogin }) {
           {mode === 'reset' && 'Set new password'}
         </h1>
         <p className="login-sub">
-          {mode === 'login' && 'Verified Gmail login for rooms, E2EE DMs, posts & calls.'}
+          {mode === 'login' && 'Verified Gmail login for rooms, encrypted DMs, posts & calls.'}
           {mode === 'twofactor' && `Enter the 6-digit code sent to ${twoFaState.maskedEmail || 'your email'}, or a recovery backup code.`}
           {mode === 'register' && 'Sign up with Gmail — OTP verification required to enter.'}
           {mode === 'verify' && 'Enter the 6-digit OTP sent to your Gmail address.'}
@@ -832,9 +845,25 @@ export default function Login({ onLogin }) {
         </div>
 
         <p className="login-note icon-chip" style={{ justifyContent: 'center' }}>
-          <IcoLock size={12} /> Verified Gmail Login · <strong>E2EE Private Chats</strong> · Friends-Only Calls
+          <IcoLock size={12} /> Verified Gmail Login · <strong>Encrypted DMs</strong> · Friends-Only Calls
         </p>
+        <div className="login-legal-links">
+          <button type="button" onClick={() => setLegalTab('privacy')}>Privacy Policy</button>
+          <span>·</span>
+          <button type="button" onClick={() => setLegalTab('terms')}>Terms of Service</button>
+        </div>
       </div>
+
+      <LegalModal
+        open={Boolean(legalTab)}
+        initialTab={legalTab || 'privacy'}
+        onClose={() => {
+          setLegalTab(null);
+          if (window.location.hash === '#privacy' || window.location.hash === '#terms') {
+            window.history.replaceState({}, document.title, window.location.pathname + window.location.search);
+          }
+        }}
+      />
     </div>
   );
 }

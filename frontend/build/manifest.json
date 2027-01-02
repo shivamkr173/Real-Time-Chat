@@ -1,7 +1,7 @@
 {
   "short_name": "KRCC Chat",
   "name": "KRCC Chat — Private Real-Time Messaging",
-  "description": "End-to-End Encrypted messaging, friends, group video calls, and community highlights.",
+  "description": "Real-time messaging, client-side encrypted DMs, passphrase-locked E2EE rooms, friends, group video calls, and highlights.",
   "icons": [
     {
       "src": "/favicon-64.png",

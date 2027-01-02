@@ -17,6 +17,8 @@ import ViewOnceModal from './ViewOnceModal';
 import CommandPalette from './CommandPalette';
 import SafetyNumberModal from './SafetyNumberModal';
 import ChatInfoDrawer from './ChatInfoDrawer';
+import LegalModal from './LegalModal';
+import ReportModal from './ReportModal';
 import {
   IcoLock,
   IcoUsers,
@@ -488,9 +490,9 @@ function Message({
               <button
                 className="e2ee-msg-badge icon-chip"
                 onClick={(e) => { e.stopPropagation(); setShowCipher((v) => !v); }}
-                title="End-to-End Encrypted (click to inspect ciphertext)"
+                title={msg.peer || msg.recipient ? 'Client-side encrypted (key-synced vault — click to inspect ciphertext)' : 'End-to-End Encrypted (click to inspect ciphertext)'}
               >
-                <IcoLock size={10} /> E2EE
+                <IcoLock size={10} /> {msg.peer || msg.recipient ? 'ENC' : 'E2EE'}
               </button>
             )}
             <span className="msg-time">{fmtTime(msg.timestamp)}</span>
@@ -597,6 +599,8 @@ export default function ChatRoom({
   const [groups, setGroups] = useState([]);
   const [activeGroup, setActiveGroup] = useState(null);
   const [showNewGroup, setShowNewGroup] = useState(false);
+  const [reportTarget, setReportTarget] = useState(null);
+  const [legalTab, setLegalTab] = useState(null);
 
   const fetchGroups = useCallback(async () => {
     try {
@@ -1480,6 +1484,15 @@ export default function ChatRoom({
       return;
     }
     if (action === 'delete') return setDeleteMsgs([msg]);
+    if (action === 'report') {
+      return setReportTarget({
+        targetType: 'message',
+        targetId: msg.id,
+        targetUsername: msg.sender || '',
+        label: `Message by @${msg.sender || 'unknown'}`,
+        snapshot: (msg.text || (msg.fileName ? `[File: ${msg.fileName}]` : '[Media message]')).slice(0, 180),
+      });
+    }
 
     if (action === 'star' || action === 'unstar') {
       const isStar = action === 'star';
@@ -2335,6 +2348,21 @@ export default function ChatRoom({
         showToast={showToast}
       />
 
+      {reportTarget && (
+        <ReportModal
+          target={reportTarget}
+          token={token}
+          onClose={() => setReportTarget(null)}
+          showToast={showToast}
+        />
+      )}
+
+      <LegalModal
+        open={Boolean(legalTab)}
+        initialTab={legalTab || 'privacy'}
+        onClose={() => setLegalTab(null)}
+      />
+
       <ChatInfoDrawer
         open={showInfoDrawer && inConversation}
         onClose={() => setShowInfoDrawer(false)}
@@ -2598,27 +2626,45 @@ export default function ChatRoom({
                 </button>
               )}
               {!viewProfileData.profile.isSelf && (
-                <button
-                  type="button"
-                  className="btn-sm danger-outline"
-                  onClick={async () => {
-                    const targetU = viewProfileData.profile.username;
-                    const prevBlocked = Boolean(viewProfileData.profile.isBlocked);
-                    const nextBlocked = !prevBlocked;
-                    setViewProfileData((prev) => (prev ? { ...prev, profile: { ...prev.profile, isBlocked: nextBlocked } } : prev));
-                    showToast(nextBlocked ? `Blocked @${targetU}` : `Unblocked @${targetU}`);
-                    try {
-                      const res = await apiFetch(`/api/auth/block/${encodeURIComponent(targetU)}`, { method: 'POST', token });
-                      if (res.user && onUserUpdate) onUserUpdate(res.user);
-                      setViewProfileData((prev) => (prev ? { ...prev, profile: { ...prev.profile, isBlocked: Boolean(res.blocked) } } : prev));
-                    } catch (err) {
-                      setViewProfileData((prev) => (prev ? { ...prev, profile: { ...prev.profile, isBlocked: prevBlocked } } : prev));
-                      showToast(err.message);
-                    }
-                  }}
-                >
-                  {viewProfileData.profile.isBlocked ? 'Unblock' : 'Block'}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn-sm danger-outline"
+                    onClick={async () => {
+                      const targetU = viewProfileData.profile.username;
+                      const prevBlocked = Boolean(viewProfileData.profile.isBlocked);
+                      const nextBlocked = !prevBlocked;
+                      setViewProfileData((prev) => (prev ? { ...prev, profile: { ...prev.profile, isBlocked: nextBlocked } } : prev));
+                      showToast(nextBlocked ? `Blocked @${targetU}` : `Unblocked @${targetU}`);
+                      try {
+                        const res = await apiFetch(`/api/auth/block/${encodeURIComponent(targetU)}`, { method: 'POST', token });
+                        if (res.user && onUserUpdate) onUserUpdate(res.user);
+                        setViewProfileData((prev) => (prev ? { ...prev, profile: { ...prev.profile, isBlocked: Boolean(res.blocked) } } : prev));
+                      } catch (err) {
+                        setViewProfileData((prev) => (prev ? { ...prev, profile: { ...prev.profile, isBlocked: prevBlocked } } : prev));
+                        showToast(err.message);
+                      }
+                    }}
+                  >
+                    {viewProfileData.profile.isBlocked ? 'Unblock' : 'Block'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm danger-outline"
+                    onClick={() => {
+                      const targetU = viewProfileData.profile.username;
+                      setReportTarget({
+                        targetType: 'user',
+                        targetId: targetU,
+                        targetUsername: targetU,
+                        label: `@${targetU}`,
+                        snapshot: (viewProfileData.profile.bio || '').slice(0, 180),
+                      });
+                    }}
+                  >
+                    Report
+                  </button>
+                </>
               )}
             </div>
 
@@ -2808,10 +2854,10 @@ export default function ChatRoom({
                           type="button"
                           className="e2ee-pill icon-chip e2ee-pill-btn"
                           onClick={openSafetyNumber}
-                          title="Verify SHA-256 safety number & connection"
+                          title="Verify SHA-256 safety number & encryption details"
                         >
                           <IcoLock size={11} />
-                          <span className="e2ee-pill-text">E2EE</span>
+                          <span className="e2ee-pill-text">Encrypted</span>
                         </button>
                         <span className="room-name" style={{ cursor: 'pointer' }} onClick={() => openUserProfile(activeChat.peer)}>
                           @{activeChat.peer}
@@ -3129,6 +3175,7 @@ export default function ChatRoom({
                   openDmWithFriend({ username: uname, publicKey: f?.publicKey });
                 }}
                 onOpenAdmin={onOpenAdmin}
+                onOpenLegal={setLegalTab}
                 onLogout={onLogout}
                 showToast={showToast}
               />
@@ -3475,7 +3522,7 @@ export default function ChatRoom({
                 {activeChat.type === 'dm' && (
                   <div className="e2ee-banner icon-chip">
                     <IcoLock size={13} />
-                    <span>Messages, files &amp; voice notes with <strong>@{activeChat.peer}</strong> are End-to-End Encrypted and permanently saved. Call history stays in the <strong>Calls</strong> folder.</span>
+                    <span>Messages, files &amp; voice notes with <strong>@{activeChat.peer}</strong> are client-side encrypted with key-vault sync for multi-device access. Call history stays in the <strong>Calls</strong> folder.</span>
                   </div>
                 )}
 

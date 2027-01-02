@@ -14,7 +14,9 @@ import {
   IcoX,
   IcoBookmark,
   IcoArchive,
+  IcoAlert,
 } from './Icons';
+import ReportModal from './ReportModal';
 
 export const REACTIONS = [
   { key: 'like', label: 'Like', Icon: IcoThumbsUp, color: '#2dd4bf' },
@@ -130,6 +132,7 @@ export function PostCard({
   const [showComments, setShowComments] = useState(false);
   const [commentText, setCommentText] = useState('');
   const [sendingCmt, setSendingCmt] = useState(false);
+  const [reportTarget, setReportTarget] = useState(null);
 
   const reactions = (post.reactions && typeof post.reactions === 'object') ? post.reactions : {};
   const comments = Array.isArray(post.comments) ? post.comments : [];
@@ -390,6 +393,24 @@ export function PostCard({
           <span>{isSaved ? 'Saved' : 'Save'}</span>
         </button>
 
+        {!canManage && (
+          <button
+            type="button"
+            className="post-act-btn icon-chip"
+            onClick={() => setReportTarget({
+              targetType: 'post',
+              targetId: post.id,
+              targetUsername: post.author,
+              label: `Post by @${post.author}`,
+              snapshot: (post.text || (post.image ? '[Image post]' : '')).slice(0, 180),
+            })}
+            title="Report post"
+          >
+            <IcoAlert size={13} />
+            <span>Report</span>
+          </button>
+        )}
+
         {canManage && (
           <>
             <button
@@ -486,6 +507,15 @@ export function PostCard({
             </button>
           </form>
         </div>
+      )}
+
+      {reportTarget && (
+        <ReportModal
+          target={reportTarget}
+          token={token}
+          onClose={() => setReportTarget(null)}
+          showToast={showToast}
+        />
       )}
     </article>
   );

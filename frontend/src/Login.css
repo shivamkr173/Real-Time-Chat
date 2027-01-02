@@ -451,6 +451,27 @@
 }
 .login-note strong { color: var(--text-soft, #cbd2dc); font-weight: 600; }
 
+.login-legal-links {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--text-faint, #677185);
+}
+.login-legal-links button {
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  color: #94a3b8;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.login-legal-links button:hover { color: #5eead4; }
+
 /* ── Mobile ── */
 @media (max-width: 480px) {
   .login-page { padding: 14px 12px; }

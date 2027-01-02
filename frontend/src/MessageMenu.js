@@ -165,6 +165,11 @@ export function MessageContextMenu({
         <button className="mm-item" onClick={() => fire('select')}>
           <ISelect /><span>Select</span>
         </button>
+        {!isOwn && !isDeleted && (
+          <button className="mm-item danger" onClick={() => fire('report')}>
+            <IInfo /><span>Report message</span>
+          </button>
+        )}
         <button className="mm-item danger" onClick={() => fire('delete')}>
           <IDelete /><span>Delete</span>
         </button>
@@ -208,7 +213,11 @@ export function MessageInfoModal({ msg, myUsername, onClose }) {
           )}
           <div className="mm-info-row">
             <span>Encryption</span>
-            <strong className="icon-chip">{msg.encrypted ? <><IcoLock size={12} /> End-to-End Encrypted</> : 'Standard Room'}</strong>
+            <strong className="icon-chip">
+              {msg.encrypted
+                ? <><IcoLock size={12} /> {msg.peer || msg.recipient ? 'Client-side (Key-Synced)' : 'End-to-End Encrypted'}</>
+                : 'TLS in transit'}
+            </strong>
           </div>
           {msg.forwarded && (
             <div className="mm-info-row"><span>Tag</span><strong className="icon-chip"><IcoForward size={12} /> Forwarded</strong></div>
@@ -266,12 +275,12 @@ export function ForwardModal({ messages = [], friends = [], rooms = [], onForwar
           autoFocus
         />
         <div className="modal-list" style={{ maxHeight: 320 }}>
-          {filteredFriends.length > 0 && <div className="mm-fwd-section">Friends (E2EE)</div>}
+          {filteredFriends.length > 0 && <div className="mm-fwd-section">Friends (Encrypted)</div>}
           {filteredFriends.map((f) => (
             <div key={`f-${f.username}`} className="modal-user-row">
               <div className="modal-user-info">
                 <span className="modal-uname">{f.name || f.username} <span className="muted-txt">@{f.username}</span></span>
-                <span className={`modal-status icon-chip ${f.online ? 'on' : ''}`}>{f.online ? 'Online' : 'Offline'} · <IcoLock size={10} /> E2EE</span>
+                <span className={`modal-status icon-chip ${f.online ? 'on' : ''}`}>{f.online ? 'Online' : 'Offline'} · <IcoLock size={10} /> Encrypted</span>
               </div>
               <button className="btn-sm green" disabled={sending} onClick={() => pick({ type: 'dm', peer: f.username })}>
                 Send

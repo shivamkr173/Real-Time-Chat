@@ -69,8 +69,8 @@ export default function SafetyNumberModal({
           <div className="sn-title-wrap">
             <span className="sn-shield"><IcoShield size={18} /></span>
             <div>
-              <h3>End-to-End Encryption</h3>
-              <p>Verified session with @{peerUsername}</p>
+              <h3>DM Encryption &amp; Safety</h3>
+              <p>Key-synced session with @{peerUsername}</p>
             </div>
           </div>
           <button type="button" className="ct-close" onClick={onClose} aria-label="Close">
@@ -86,7 +86,7 @@ export default function SafetyNumberModal({
           {rttMs != null && connStatus === 'connected' && (
             <span className="sn-rtt-pill">{rttMs} ms latency</span>
           )}
-          <span className="sn-alg-pill">ECDH P-256 · AES-GCM</span>
+          <span className="sn-alg-pill">ECDH P-256 · AES-GCM · Vault</span>
         </div>
 
         <div className="sn-fp-box">
@@ -113,7 +113,7 @@ export default function SafetyNumberModal({
         </div>
 
         <p className="sn-help">
-          Compare these 60 digits with <strong>@{peerUsername}</strong> on another trusted channel. If they match, your direct messages, media, and voice notes are encrypted solely between your devices.
+          Direct messages, media, and voice notes with <strong>@{peerUsername}</strong> are encrypted in your browser before storage. For multi-device sync, keys are backed up in an AES-256-GCM server-wrapped key vault — so DMs are <em>key-synced encrypted</em>, not strictly zero-knowledge E2EE. Passphrase-locked private rooms are strict E2EE, while public rooms and group chats use TLS transport encryption only.
         </p>
 
         <div className="sn-actions">

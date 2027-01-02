@@ -61,6 +61,7 @@ export default function ProfilePage({
   onOpenProfile,
   onMessageFriend,
   onOpenAdmin,
+  onOpenLegal,
   onLogout,
   showToast,
 }) {
@@ -185,6 +186,7 @@ export default function ProfilePage({
         handleSaveEmailPrefs={handleSaveEmailPrefs}
         onOpenProfile={onOpenProfile}
         onOpenAdmin={onOpenAdmin}
+        onOpenLegal={onOpenLegal}
         onLogout={onLogout}
         showToast={showToast}
       />

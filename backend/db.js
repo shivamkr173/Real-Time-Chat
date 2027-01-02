@@ -242,6 +242,21 @@ const groupMessageSchema = new mongoose.Schema({
   timestamp: { type: Number, default: () => Date.now(), index: true },
 });
 
+const reportSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  reporter: { type: String, required: true, index: true },
+  targetType: { type: String, enum: ['user', 'message', 'post'], required: true },
+  targetId: { type: String, required: true },
+  targetUsername: { type: String, default: '' },
+  reason: { type: String, required: true },
+  details: { type: String, default: '' },
+  snapshot: { type: String, default: '' },
+  status: { type: String, enum: ['open', 'resolved', 'dismissed'], default: 'open', index: true },
+  reviewedBy: { type: String, default: null },
+  reviewedAt: { type: Number, default: null },
+  createdAt: { type: Number, default: () => Date.now(), index: true },
+});
+
 const UserModel = mongoose.model('User', userSchema);
 const SessionModel = mongoose.model('Session', sessionSchema);
 const RoomModel = mongoose.model('Room', roomSchema);
@@ -255,6 +270,7 @@ const NotificationModel = mongoose.model('Notification', notificationSchema);
 const CapsuleModel = mongoose.model('Capsule', capsuleSchema);
 const GroupModel = mongoose.model('Group', groupSchema);
 const GroupMessageModel = mongoose.model('GroupMessage', groupMessageSchema);
+const ReportModel = mongoose.model('Report', reportSchema);
 
 function normalizeMongoUri(raw) {
   const m = (raw || '').trim().match(/^(mongodb(?:\+srv)?:\/\/)([^:]+):(.*)@([^@\/]+)(\/.*)?$/);
@@ -1308,6 +1324,60 @@ async function getGroupMessages(groupId, limit = 120) {
   return ((db.groupHistory && db.groupHistory[groupId]) || []).slice(-limit);
 }
 
+async function createReport(entry) {
+  const doc = {
+    id: entry.id || `rep-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    reporter: entry.reporter,
+    targetType: entry.targetType,
+    targetId: String(entry.targetId || ''),
+    targetUsername: String(entry.targetUsername || ''),
+    reason: String(entry.reason || 'Other').slice(0, 80),
+    details: String(entry.details || '').slice(0, 600),
+    snapshot: String(entry.snapshot || '').slice(0, 400),
+    status: 'open',
+    reviewedBy: null,
+    reviewedAt: null,
+    createdAt: Date.now(),
+  };
+  if (mongoConnected) {
+    const created = await ReportModel.create(doc);
+    return created.toObject ? created.toObject() : created;
+  }
+  const db = store.getDb();
+  if (!Array.isArray(db.reports)) db.reports = [];
+  db.reports.unshift(doc);
+  if (db.reports.length > 500) db.reports = db.reports.slice(0, 500);
+  store.saveDb();
+  return doc;
+}
+
+async function listReports(limit = 150) {
+  if (mongoConnected) {
+    return ReportModel.find({}).sort({ createdAt: -1 }).limit(limit).lean();
+  }
+  const db = store.getDb();
+  return (Array.isArray(db.reports) ? db.reports : []).slice(0, limit);
+}
+
+async function updateReportStatus(id, status, reviewedBy) {
+  const cleanStatus = ['open', 'resolved', 'dismissed'].includes(status) ? status : 'resolved';
+  const patch = {
+    status: cleanStatus,
+    reviewedBy: reviewedBy || null,
+    reviewedAt: Date.now(),
+  };
+  if (mongoConnected) {
+    return ReportModel.findOneAndUpdate({ id }, { $set: patch }, { returnDocument: 'after' }).lean();
+  }
+  const db = store.getDb();
+  if (!Array.isArray(db.reports)) return null;
+  const idx = db.reports.findIndex((r) => r.id === id);
+  if (idx === -1) return null;
+  db.reports[idx] = { ...db.reports[idx], ...patch };
+  store.saveDb();
+  return db.reports[idx];
+}
+
 module.exports = {
   initDb,
   isMongoConnected,
@@ -1378,4 +1448,7 @@ module.exports = {
   deleteGroup,
   pushGroupMessage,
   getGroupMessages,
+  createReport,
+  listReports,
+  updateReportStatus,
 };

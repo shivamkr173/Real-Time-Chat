@@ -3082,9 +3082,38 @@ app.delete('/api/search-history', requireAuth, async (req, res) => {
 
 // ─────────────────────────────────────────────
 // Admin Panel REST APIs
+app.post('/api/reports', requireAuth, async (req, res) => {
+  const { targetType, targetId, targetUsername, reason, details, snapshot } = req.body || {};
+  const cleanType = String(targetType || '').toLowerCase();
+  if (!['user', 'message', 'post'].includes(cleanType)) {
+    return res.status(400).json({ error: 'Invalid report type.' });
+  }
+  if (!targetId) {
+    return res.status(400).json({ error: 'Report target is required.' });
+  }
+  const cleanReason = String(reason || '').trim().slice(0, 80);
+  if (!cleanReason) {
+    return res.status(400).json({ error: 'Please select a reason for this report.' });
+  }
+  if (cleanType === 'user' && String(targetUsername || targetId).toLowerCase() === req.user.username.toLowerCase()) {
+    return res.status(400).json({ error: 'You cannot report your own account.' });
+  }
+  const report = await db.createReport({
+    reporter: req.user.username,
+    targetType: cleanType,
+    targetId: String(targetId).slice(0, 120),
+    targetUsername: String(targetUsername || '').slice(0, 60),
+    reason: cleanReason,
+    details: String(details || '').trim().slice(0, 600),
+    snapshot: String(snapshot || '').trim().slice(0, 400),
+  });
+  await db.addAuditLog('REPORT_SUBMITTED', req.user.username, `${cleanType}:${targetUsername || targetId}`, cleanReason);
+  res.status(201).json({ ok: true, report });
+});
+
 // ─────────────────────────────────────────────
 app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
-  const [allUsersRaw, roomsList, blockedWords, auditLogs, counts, roomCountsMap, sessionCountsMap] = await Promise.all([
+  const [allUsersRaw, roomsList, blockedWords, auditLogs, counts, roomCountsMap, sessionCountsMap, reports] = await Promise.all([
     db.listUsers(),
     db.listRooms(),
     db.getBlockedWords(),
@@ -3092,6 +3121,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
     db.getMessageCounts(),
     db.getRoomMessageCountsMap(),
     db.getActiveSessionCountsMap(),
+    db.listReports(150),
   ]);
 
   const onlineUsers = getOnlineUsernames();
@@ -3122,12 +3152,26 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
       totalPosts: counts.totalPosts || 0,
       highlightedPosts: counts.highlightedPosts || 0,
       bannedUsers: allUsers.filter((u) => u.banned).length,
+      openReports: (reports || []).filter((r) => r.status === 'open').length,
     },
     users: allUsers,
     rooms: roomStats,
     blockedWords,
     auditLogs,
+    reports: reports || [],
   });
+});
+
+app.post('/api/admin/reports/:id/status', requireAuth, requireAdmin, async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const status = String(req.body?.status || '').trim();
+  if (!['open', 'resolved', 'dismissed'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid report status.' });
+  }
+  const updated = await db.updateReportStatus(id, status, req.user.username);
+  if (!updated) return res.status(404).json({ error: 'Report not found.' });
+  await db.addAuditLog('REPORT_UPDATED', req.user.username, id, `Marked as ${status}`);
+  res.json({ ok: true, report: updated });
 });
 
 app.post('/api/admin/users/:username/revoke-sessions', requireAuth, requireAdmin, async (req, res) => {
@@ -3551,8 +3595,15 @@ wss.on('connection', (ws) => {
       case 'PRIVATE_MESSAGE': {
         const c = clients.get(ws);
         if (!c || !c.username || !data.recipient) return;
-        const recipientUser = await db.findUser(data.recipient);
-        if (!recipientUser) return;
+        const [senderUser, recipientUser] = await Promise.all([db.findUser(c.username), db.findUser(data.recipient)]);
+        if (!senderUser || !recipientUser) return;
+        if (
+          (senderUser.blockedUsers || []).includes(recipientUser.username) ||
+          (recipientUser.blockedUsers || []).includes(senderUser.username)
+        ) {
+          sendTo(ws, { type: 'ERROR', error: 'You cannot send messages to this user.' });
+          return;
+        }
 
         const dmMsg = {
           type: 'PRIVATE_MESSAGE',
@@ -3770,7 +3821,20 @@ wss.on('connection', (ws) => {
 
         // Only require friendship between the INVITER and the TARGET
         // (does NOT require target to be friends with everyone already in the call)
-        const me = await db.findUser(c.username);
+        const [me, targetUser] = await Promise.all([db.findUser(c.username), db.findUser(target)]);
+        if (
+          !targetUser ||
+          (me?.blockedUsers || []).includes(target) ||
+          (targetUser.blockedUsers || []).includes(c.username)
+        ) {
+          sendTo(ws, {
+            type: 'CALL_ERROR',
+            callId: data.callId || null,
+            fatal: !data.callId,
+            message: 'You cannot call this user.',
+          });
+          return;
+        }
         const isFriend = Boolean(me && (me.friends || []).includes(target));
         if (!isFriend) {
           sendTo(ws, {

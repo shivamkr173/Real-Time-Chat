@@ -196,6 +196,20 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
     }
   };
 
+  const handleReportStatus = async (reportId, status) => {
+    try {
+      await apiFetch(`/api/admin/reports/${encodeURIComponent(reportId)}/status`, {
+        method: 'POST',
+        token,
+        body: { status },
+      });
+      showToast(`Report marked as ${status}`);
+      loadOverview();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
   const filteredUsers = (data?.users || []).filter((u) => {
     if (userSearch && !u.username.toLowerCase().includes(userSearch.toLowerCase())) return false;
     if (userFilter === 'online' && !u.online) return false;
@@ -243,6 +257,7 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
           ['users', <><IcoUsers size={13} /> Users ({data?.users?.length || 0})</>],
           ['rooms', <><IcoMessage size={13} /> Rooms ({data?.rooms?.length || 0})</>],
           ['filter', <><IcoShield size={13} /> Content Filter ({data?.blockedWords?.length || 0})</>],
+          ['reports', <><IcoAlert size={13} /> Reports ({data?.stats?.openReports ?? (data?.reports || []).filter((r) => r.status === 'open').length})</>],
           ['logs', <><IcoFile size={13} /> Audit Logs</>],
         ].map(([key, label]) => (
           <button
@@ -282,13 +297,13 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                     <span className="stat-val">{data.stats.totalRoomMessages}</span>
                   </div>
                   <div className="stat-card purple">
-                    <span className="stat-label">Encrypted DMs (E2EE)</span>
+                    <span className="stat-label">Key-Synced Encrypted DMs</span>
                     <span className="stat-val">{data.stats.totalEncryptedDms}</span>
-                    <span className="stat-sub icon-chip"><IcoLock size={11} /> Ciphertext only — unreadable</span>
+                    <span className="stat-sub icon-chip"><IcoLock size={11} /> Stored as ciphertext (vault-synced)</span>
                   </div>
                   <div className="stat-card red">
-                    <span className="stat-label">System Status</span>
-                    <span className="stat-val" style={{ fontSize: 16 }}>{data.database || 'Active'}</span>
+                    <span className="stat-label">Open Reports</span>
+                    <span className="stat-val">{data.stats.openReports ?? 0}</span>
                     <span className="stat-sub icon-chip" style={{ color: data.emailConfigured ? '#6bcb77' : '#ffd93d' }}>
                       {data.emailConfigured ? <><IcoBell size={11} /> Mail Active</> : <><IcoAlert size={11} /> Mail Not Set</>}
                     </span>
@@ -555,6 +570,88 @@ export default function AdminPanel({ token, currentUser, onBackToChat, onLogout 
                   {data.blockedWords.length === 0 && (
                     <p className="muted-txt">No blocked words configured.</p>
                   )}
+                </div>
+              </div>
+            )}
+
+            {tab === 'reports' && data && (
+              <div className="admin-card">
+                <div className="toolbar-row">
+                  <h2 className="icon-chip"><IcoAlert size={16} /> User &amp; Content Reports</h2>
+                  <span className="muted-txt" style={{ fontSize: 12 }}>
+                    {(data.reports || []).filter((r) => r.status === 'open').length} open · {(data.reports || []).length} total
+                  </span>
+                </div>
+                <div className="admin-table-wrap">
+                  <table className="admin-table">
+                    <thead>
+                      <tr>
+                        <th>Time</th>
+                        <th>Target</th>
+                        <th>Reporter</th>
+                        <th>Reason &amp; Details</th>
+                        <th>Status</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(data.reports || []).map((r) => (
+                        <tr key={r.id}>
+                          <td className="mono-sm">{new Date(r.createdAt).toLocaleString()}</td>
+                          <td>
+                            <span className="log-action">{r.targetType}</span>
+                            <div className="muted-txt" style={{ fontSize: 11, marginTop: 2 }}>
+                              {r.targetUsername ? `@${r.targetUsername}` : r.targetId}
+                            </div>
+                          </td>
+                          <td>@{r.reporter}</td>
+                          <td style={{ maxWidth: 320 }}>
+                            <strong>{r.reason}</strong>
+                            {r.details && <div className="muted-txt" style={{ fontSize: 12, marginTop: 2 }}>{r.details}</div>}
+                            {r.snapshot && (
+                              <div className="muted-txt" style={{ fontSize: 11, marginTop: 4, fontStyle: 'italic' }}>
+                                “{r.snapshot}”
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <span className={`role-tag ${r.status === 'open' ? 'admin' : 'user'}`}>
+                              {r.status}
+                            </span>
+                          </td>
+                          <td className="action-cells">
+                            {r.status === 'open' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="tbl-btn green"
+                                  onClick={() => handleReportStatus(r.id, 'resolved')}
+                                >
+                                  Resolve
+                                </button>
+                                <button
+                                  type="button"
+                                  className="tbl-btn"
+                                  onClick={() => handleReportStatus(r.id, 'dismissed')}
+                                >
+                                  Dismiss
+                                </button>
+                              </>
+                            ) : (
+                              <span className="muted-txt" style={{ fontSize: 11 }}>
+                                {r.reviewedBy ? `By @${r.reviewedBy}` : 'Reviewed'}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                      {(data.reports || []).length === 0 && (
+                        <tr>
+                          <td colSpan={6} className="empty-cell">No reports submitted yet.</td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
                 </div>
               </div>
             )}

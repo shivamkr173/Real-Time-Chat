@@ -4,7 +4,7 @@ services:
     runtime: node
     plan: free
     buildCommand: npm install && npm install --prefix backend
-    startCommand: node backend/server.js
+    startCommand: node --max-old-space-size=384 backend/server.js
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV

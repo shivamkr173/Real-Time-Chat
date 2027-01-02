@@ -13,7 +13,13 @@ const razorpay = require('./razorpay');
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '15mb' }));
+const jsonSmall = express.json({ limit: '2mb' });
+const jsonLarge = express.json({ limit: '8mb' });
+const LARGE_BODY_PATHS = new Set(['/api/posts', '/api/auth/profile', '/api/storage/upload']);
+app.use((req, res, next) => {
+  if (LARGE_BODY_PATHS.has(req.path)) return jsonLarge(req, res, next);
+  return jsonSmall(req, res, next);
+});
 
 async function notifyUserPush(username, payload) {
   if (!username || !push.isConfigured()) return;
@@ -28,7 +34,7 @@ async function notifyUserPush(username, payload) {
 }
 
 const server = http.createServer(app);
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocket.Server({ server, maxPayload: 8 * 1024 * 1024 });
 
 // Active connections
 const rooms = new Map();       // Map<roomName, Set<{ ws, username }>>
@@ -609,10 +615,16 @@ function parseTurnEnv() {
 
 app.get('/health', (req, res) => {
   const turnInfo = parseTurnEnv();
+  const mem = process.memoryUsage();
   res.status(200).json({
     ok: true,
     service: 'KRCC Chat Server',
     database: db.isMongoConnected() ? 'MongoDB Atlas' : 'Local JSON Fallback',
+    memMb: {
+      rss: Math.round(mem.rss / 1048576),
+      heapUsed: Math.round(mem.heapUsed / 1048576),
+      heapTotal: Math.round(mem.heapTotal / 1048576),
+    },
     emailConfigured: mailer.isMailConfigured(),
     mailProvider: mailer.getMailProvider(),
     turnConfigured: turnInfo.hasMeteredEndpoint || turnInfo.urls.length > 0,
@@ -1619,7 +1631,11 @@ app.get('/api/users/suggestions', requireAuth, async (req, res) => {
 
 app.get('/api/account/activity', requireAuth, async (req, res) => {
   const me = req.user;
-  const allPosts = await db.listPosts({ includeArchived: true, limit: 500 });
+  const allPosts = await db.listPosts({
+    includeArchived: true,
+    limit: 500,
+    projection: 'author archived highlighted comments.author reactions likes',
+  });
   const myPosts = allPosts.filter((p) => p.author === me.username);
   let commentsGiven = 0;
   let reactionsGiven = 0;
@@ -4804,6 +4820,29 @@ setInterval(async () => {
     }
   } catch {}
 }, 60 * 1000);
+
+// Prune in-memory timestamp Maps every 10 minutes to prevent unbounded growth
+const MAP_TTL_MS = 60 * 60 * 1000;
+const MAP_MAX_ENTRIES = 2000;
+function pruneTimestampMap(map) {
+  const cutoff = Date.now() - MAP_TTL_MS;
+  for (const [key, ts] of map.entries()) {
+    if (ts < cutoff) map.delete(key);
+  }
+  if (map.size > MAP_MAX_ENTRIES) {
+    const excess = map.size - MAP_MAX_ENTRIES;
+    let i = 0;
+    for (const key of map.keys()) {
+      map.delete(key);
+      i += 1;
+      if (i >= excess) break;
+    }
+  }
+}
+setInterval(() => {
+  pruneTimestampMap(lastDmEmailAt);
+  pruneTimestampMap(lastSessionTouchAt);
+}, 10 * 60 * 1000);
 
 // Keep Render from spinning down — ping every 14 minutes
 const https = require('https');

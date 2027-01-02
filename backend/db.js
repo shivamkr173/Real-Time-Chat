@@ -327,7 +327,11 @@ async function initDb() {
   const uri = normalizeMongoUri(rawUri);
 
   try {
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 8000 });
+    await mongoose.connect(uri, {
+      serverSelectionTimeoutMS: 8000,
+      maxPoolSize: 5,
+      minPoolSize: 1,
+    });
     mongoConnected = true;
     console.log('✅ Connected to MongoDB Atlas');
 
@@ -450,9 +454,11 @@ async function renameUser(oldUsername, newUsername, patch = {}) {
   return updated;
 }
 
-async function listUsers() {
+const LIST_USERS_DEFAULT_PROJECTION = '-passwordHash -salt -emailOtpHash -resetTokenHash -twoFaOtpHash -twoFaBackupCodes -e2eeKeyVault -pushSubscriptions';
+
+async function listUsers(projection = LIST_USERS_DEFAULT_PROJECTION) {
   if (mongoConnected) {
-    return UserModel.find({}).lean();
+    return UserModel.find({}).select(projection).lean();
   }
   return Object.values(store.getDb().users);
 }
@@ -509,7 +515,7 @@ async function getPostById(id) {
   return (db.posts || []).find((p) => p.id === id) || null;
 }
 
-async function listPosts({ author, authors, highlightedOnly, ids, archivedOnly = false, includeArchived = false, limit = 100 } = {}) {
+async function listPosts({ author, authors, highlightedOnly, ids, archivedOnly = false, includeArchived = false, limit = 100, projection = null } = {}) {
   if (mongoConnected) {
     const query = {};
     if (author) query.author = author;
@@ -518,7 +524,9 @@ async function listPosts({ author, authors, highlightedOnly, ids, archivedOnly =
     if (highlightedOnly) query.highlighted = true;
     if (archivedOnly) query.archived = true;
     else if (!includeArchived) query.archived = { $ne: true };
-    return PostModel.find(query).sort({ highlighted: -1, createdAt: -1 }).limit(limit).lean();
+    const q = PostModel.find(query).sort({ highlighted: -1, createdAt: -1 }).limit(limit);
+    if (projection) q.select(projection);
+    return q.lean();
   }
   let list = [...(store.getDb().posts || [])];
   if (author) list = list.filter((p) => p.author === author);

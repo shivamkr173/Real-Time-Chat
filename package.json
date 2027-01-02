@@ -4,7 +4,11 @@
   "private": true,
   "main": "backend/server.js",
   "scripts": {
-    "start": "node backend/server.js"
+    "start": "node backend/server.js",
+    "test": "node --test tests/*.test.js",
+    "check:backend": "node --check backend/server.js backend/db.js backend/store.js backend/mailer.js backend/objectStorage.js backend/push.js backend/razorpay.js",
+    "lint:frontend": "npx --prefix frontend eslint --no-eslintrc --env browser,es2021 --global process --parser-options=ecmaVersion:2022,sourceType:module,ecmaFeatures:{jsx:true} --rule 'no-undef: error' frontend/src/*.js",
+    "build:frontend": "CI=true npm run build --prefix frontend"
   },
   "dependencies": {
     "cors": "^2.8.5",

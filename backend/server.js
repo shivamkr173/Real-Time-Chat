@@ -7,10 +7,25 @@ const WebSocket = require('ws');
 const store = require('./store');
 const db = require('./db');
 const mailer = require('./mailer');
+const objectStorage = require('./objectStorage');
+const push = require('./push');
+const razorpay = require('./razorpay');
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
+
+async function notifyUserPush(username, payload) {
+  if (!username || !push.isConfigured()) return;
+  try {
+    const user = await db.findUser(username);
+    const subs = Array.isArray(user?.pushSubscriptions) ? user.pushSubscriptions : [];
+    if (subs.length === 0) return;
+    await push.sendPushToSubscriptions(subs, payload, async (expiredEndpoint) => {
+      await db.removePushSubscription(username, expiredEndpoint);
+    });
+  } catch {}
+}
 
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
@@ -1908,6 +1923,8 @@ function serializeRoomForUser(room, username, role) {
   return {
     name: room.name,
     isPrivate: Boolean(room.isPrivate),
+    isAnnouncement: Boolean(room.isAnnouncement),
+    disappearingSec: Number(room.disappearingSec || 0),
     createdBy: room.createdBy || 'system',
     isRoomAdmin: isOwnerOrAdmin,
     memberCount: Array.isArray(room.approvedMembers) ? room.approvedMembers.length : 0,
@@ -3112,6 +3129,395 @@ app.post('/api/reports', requireAuth, async (req, res) => {
 });
 
 // ─────────────────────────────────────────────
+// White-Label Branding APIs
+// ─────────────────────────────────────────────
+app.get('/api/branding', async (req, res) => {
+  try {
+    const branding = await db.getBranding();
+    res.json({ branding });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not load branding.' });
+  }
+});
+
+app.put('/api/admin/branding', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const branding = await db.setBranding(req.body || {}, req.user.username);
+    await db.addAuditLog('BRANDING_UPDATED', req.user.username, branding.appName, 'Updated white-label branding');
+    broadcastToAll({ type: 'BRANDING_UPDATE', branding });
+    res.json({ ok: true, branding });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Could not update branding.' });
+  }
+});
+
+// ─────────────────────────────────────────────
+// Web Push Notifications APIs
+// ─────────────────────────────────────────────
+app.get('/api/push/config', (req, res) => {
+  res.json({
+    enabled: push.isConfigured(),
+    publicKey: push.getPublicKey(),
+  });
+});
+
+app.post('/api/push/subscribe', requireAuth, async (req, res) => {
+  const { subscription } = req.body || {};
+  if (!subscription || !subscription.endpoint) {
+    return res.status(400).json({ error: 'Valid push subscription is required.' });
+  }
+  const subs = await db.addPushSubscription(req.user.username, subscription);
+  res.json({ ok: true, count: subs.length, enabled: push.isConfigured() });
+});
+
+app.post('/api/push/unsubscribe', requireAuth, async (req, res) => {
+  const { endpoint } = req.body || {};
+  const subs = await db.removePushSubscription(req.user.username, endpoint || null);
+  res.json({ ok: true, count: subs.length });
+});
+
+app.post('/api/push/test', requireAuth, async (req, res) => {
+  if (!push.isConfigured()) {
+    return res.status(503).json({
+      error: 'Web Push is not configured yet. Add VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in your server environment.',
+    });
+  }
+  const user = await db.findUser(req.user.username);
+  const subs = Array.isArray(user?.pushSubscriptions) ? user.pushSubscriptions : [];
+  if (subs.length === 0) {
+    return res.status(400).json({ error: 'Enable push notifications on this device first.' });
+  }
+  const result = await push.sendPushToSubscriptions(subs, {
+    title: (await db.getBranding()).appName || 'KRCC Chat',
+    body: 'Push notifications are working on this device.',
+    tag: 'krcc-test',
+    url: '/',
+  }, async (expired) => { await db.removePushSubscription(req.user.username, expired); });
+  res.json({ ok: true, ...result });
+});
+
+// ─────────────────────────────────────────────
+// Encrypted Object Storage (Cloudflare R2 / S3)
+// Browser encrypts files & voice notes BEFORE uploading ciphertext here.
+// ─────────────────────────────────────────────
+app.get('/api/storage/status', requireAuth, (req, res) => {
+  res.json(objectStorage.getConfigSummary());
+});
+
+app.post('/api/storage/upload', requireAuth, async (req, res) => {
+  if (!objectStorage.isConfigured()) {
+    return res.status(503).json({
+      configured: false,
+      error: 'Cloudflare R2 / S3 storage is not configured — falling back to database ciphertext storage.',
+    });
+  }
+  const { ciphertextBase64, scope = 'dm', contentType = 'application/octet-stream' } = req.body || {};
+  if (!ciphertextBase64 || typeof ciphertextBase64 !== 'string') {
+    return res.status(400).json({ error: 'Encrypted payload is required.' });
+  }
+  const buf = Buffer.from(ciphertextBase64, 'base64');
+  if (buf.length > 10 * 1024 * 1024) {
+    return res.status(413).json({ error: 'Encrypted attachment exceeds 10 MB limit.' });
+  }
+  const safeScope = ['dm', 'room', 'group'].includes(scope) ? scope : 'dm';
+  const key = `enc-${safeScope}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.bin`;
+  try {
+    const out = await objectStorage.putObject(key, buf, contentType === 'application/octet-stream' ? contentType : 'application/octet-stream');
+    res.status(201).json({ ok: true, objectKey: out.key, provider: out.provider, size: buf.length });
+  } catch (err) {
+    res.status(502).json({ error: err.message || 'Object storage upload failed.' });
+  }
+});
+
+app.get('/api/storage/object/:key', requireAuth, async (req, res) => {
+  const key = String(req.params.key || '');
+  if (!/^enc-(dm|room|group)-[a-z0-9-]+\.bin$/i.test(key)) {
+    return res.status(400).json({ error: 'Invalid object key.' });
+  }
+  if (!objectStorage.isConfigured()) {
+    return res.status(503).json({ error: 'Object storage is not configured.' });
+  }
+  try {
+    const obj = await objectStorage.getObject(key);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.send(obj.buffer);
+  } catch (err) {
+    res.status(err.status === 404 ? 404 : 502).json({ error: err.message || 'Could not retrieve object.' });
+  }
+});
+
+// ─────────────────────────────────────────────
+// Disappearing Messages Timer APIs
+// ─────────────────────────────────────────────
+app.get('/api/chat/disappearing', requireAuth, async (req, res) => {
+  const scope = req.query.scope === 'dm' ? 'dm' : 'room';
+  const target = String(req.query.target || '').trim();
+  if (!target) return res.status(400).json({ error: 'Target is required.' });
+  if (scope === 'dm') {
+    const seconds = await db.getDmDisappearingSec(req.user.username, target);
+    return res.json({ scope, target, seconds });
+  }
+  const roomObj = await db.getRoom(target);
+  return res.json({ scope, target, seconds: Number(roomObj?.disappearingSec || 0) });
+});
+
+app.post('/api/chat/disappearing', requireAuth, async (req, res) => {
+  const { scope, target, seconds } = req.body || {};
+  const sec = Number(seconds || 0);
+  if (!db.ALLOWED_DISAPPEARING_SECS.includes(sec)) {
+    return res.status(400).json({ error: 'Invalid disappearing timer value.' });
+  }
+  const cleanTarget = String(target || '').trim();
+  if (!cleanTarget) return res.status(400).json({ error: 'Target is required.' });
+
+  if (scope === 'dm') {
+    await db.setDmDisappearingSec(req.user.username, cleanTarget, sec);
+    const evt = { type: 'DISAPPEARING_UPDATE', scope: 'dm', peer: cleanTarget, from: req.user.username, seconds: sec };
+    sendToUsername(cleanTarget, { ...evt, peer: req.user.username });
+    sendToUsername(req.user.username, evt);
+    return res.json({ ok: true, scope: 'dm', target: cleanTarget, seconds: sec });
+  }
+
+  const roomObj = await db.getRoom(cleanTarget);
+  if (!roomObj) return res.status(404).json({ error: 'Room not found.' });
+  if (!isRoomAdmin(roomObj, req.user.username, req.user.role)) {
+    return res.status(403).json({ error: 'Only room admins can change the disappearing message timer.' });
+  }
+  await db.updateRoom(cleanTarget, { disappearingSec: sec });
+  broadcastToRoom(cleanTarget, { type: 'DISAPPEARING_UPDATE', scope: 'room', room: cleanTarget, seconds: sec, by: req.user.username });
+  await broadcastRoomsSync();
+  return res.json({ ok: true, scope: 'room', target: cleanTarget, seconds: sec });
+});
+
+// ─────────────────────────────────────────────
+// Chat Message Emoji Reactions API
+// ─────────────────────────────────────────────
+app.post('/api/messages/react', requireAuth, async (req, res) => {
+  const { scope, target, msgId, emoji } = req.body || {};
+  const cleanScope = scope === 'dm' ? 'dm' : 'room';
+  const cleanTarget = String(target || '').trim();
+  const cleanEmoji = String(emoji || '').trim().slice(0, 12);
+  if (!cleanTarget || !msgId || !cleanEmoji) {
+    return res.status(400).json({ error: 'Target, message ID, and emoji are required.' });
+  }
+  const key = cleanScope === 'dm' ? store.getDmKey(req.user.username, cleanTarget) : cleanTarget;
+  const updated = await db.toggleMessageReaction(cleanScope, key, msgId, req.user.username, cleanEmoji);
+  if (!updated) return res.status(404).json({ error: 'Message not found.' });
+
+  const payload = {
+    type: 'MESSAGE_REACTION',
+    scope: cleanScope,
+    target: cleanTarget,
+    msgId,
+    reactions: updated.reactions || {},
+  };
+  if (cleanScope === 'dm') {
+    sendToUsername(cleanTarget, { ...payload, peer: req.user.username });
+    sendToUsername(req.user.username, { ...payload, peer: cleanTarget });
+  } else {
+    broadcastToRoom(cleanTarget, payload);
+  }
+  res.json({ ok: true, reactions: updated.reactions || {} });
+});
+
+// ─────────────────────────────────────────────
+// Scheduled Calls & Razorpay Paid 1:1 Sessions
+// ─────────────────────────────────────────────
+app.get('/api/sessions/config', (req, res) => {
+  res.json({
+    razorpayEnabled: razorpay.isConfigured(),
+    razorpayKeyId: razorpay.getKeyId(),
+    currency: 'INR',
+  });
+});
+
+app.get('/api/sessions', requireAuth, async (req, res) => {
+  const list = await db.listScheduledSessionsForUser(req.user.username, req.user.role === 'admin');
+  res.json({ sessions: list, razorpayEnabled: razorpay.isConfigured(), razorpayKeyId: razorpay.getKeyId() });
+});
+
+app.post('/api/sessions', requireAuth, async (req, res) => {
+  const { title, description, guest, startsAt, durationMin, priceInr, isPublic } = req.body || {};
+  const cleanTitle = String(title || '').trim().slice(0, 100);
+  if (!cleanTitle) return res.status(400).json({ error: 'Session title is required.' });
+  const startMs = Number(startsAt);
+  if (!Number.isFinite(startMs) || startMs < Date.now() - 3600000) {
+    return res.status(400).json({ error: 'Please pick a valid future date and time.' });
+  }
+  const cleanGuest = guest ? String(guest).trim().replace(/^@/, '') : null;
+  if (cleanGuest && !(await db.findUser(cleanGuest))) {
+    return res.status(404).json({ error: `User @${cleanGuest} was not found.` });
+  }
+  const price = Math.max(0, Math.round(Number(priceInr || 0)));
+  const joinCode = Math.random().toString(36).slice(2, 10).toUpperCase();
+  const session = await db.createScheduledSession({
+    title: cleanTitle,
+    description: String(description || '').trim().slice(0, 500),
+    host: req.user.username,
+    guest: cleanGuest,
+    isPublic: Boolean(isPublic || !cleanGuest),
+    startsAt: startMs,
+    durationMin: Math.max(5, Math.min(Number(durationMin) || 30, 480)),
+    priceInr: price,
+    joinCode,
+  });
+  await db.addAuditLog('SESSION_SCHEDULED', req.user.username, session.id, `${cleanTitle} (₹${price})`);
+  if (cleanGuest) {
+    await db.createNotification({
+      recipient: cleanGuest,
+      actor: req.user.username,
+      type: 'session_invite',
+      text: `invited you to "${cleanTitle}" (${new Date(startMs).toLocaleString('en-GB')})`,
+      targetId: session.joinCode,
+    });
+    notifyUserPush(cleanGuest, {
+      title: 'Scheduled Call Invite',
+      body: `@${req.user.username} scheduled "${cleanTitle}"${price > 0 ? ` · ₹${price}` : ''}`,
+      tag: `ses-${session.id}`,
+      url: `/?join=${session.joinCode}`,
+    }).catch(() => {});
+  }
+  res.status(201).json({ ok: true, session });
+});
+
+app.get('/api/sessions/join/:code', requireAuth, async (req, res) => {
+  const session = await db.getScheduledSessionByCode(req.params.code);
+  if (!session) return res.status(404).json({ error: 'Invalid or expired join link.' });
+  const isHostOrAdmin = session.host === req.user.username || req.user.role === 'admin';
+  const hasPaid = !session.paymentRequired || session.paymentStatus === 'paid' || isHostOrAdmin;
+  res.json({
+    session,
+    canJoin: session.status !== 'cancelled' && hasPaid,
+    isHost: isHostOrAdmin,
+    razorpayEnabled: razorpay.isConfigured(),
+    razorpayKeyId: razorpay.getKeyId(),
+  });
+});
+
+app.post('/api/sessions/:id/razorpay/order', requireAuth, async (req, res) => {
+  const session = await db.getScheduledSession(req.params.id);
+  if (!session) return res.status(404).json({ error: 'Session not found.' });
+  if (!session.paymentRequired || session.priceInr <= 0) {
+    return res.status(400).json({ error: 'This session is free.' });
+  }
+  if (session.paymentStatus === 'paid') {
+    return res.status(400).json({ error: 'This session has already been paid for.' });
+  }
+  if (!razorpay.isConfigured()) {
+    return res.status(503).json({
+      error: 'Razorpay is not configured yet. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Render environment variables.',
+    });
+  }
+  try {
+    const order = await razorpay.createOrder({
+      amountInr: session.priceInr,
+      receipt: `ses_${session.joinCode}`,
+      notes: { sessionId: session.id, host: session.host, payer: req.user.username, title: session.title },
+    });
+    await db.updateScheduledSession(session.id, { razorpayOrderId: order.id });
+    res.json({ ok: true, order, keyId: razorpay.getKeyId() });
+  } catch (err) {
+    res.status(err.status || 502).json({ error: err.message });
+  }
+});
+
+app.post('/api/sessions/:id/razorpay/verify', requireAuth, async (req, res) => {
+  const session = await db.getScheduledSession(req.params.id);
+  if (!session) return res.status(404).json({ error: 'Session not found.' });
+  const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = req.body || {};
+  const valid = razorpay.verifyPaymentSignature({ orderId, paymentId, signature });
+  if (!valid || (session.razorpayOrderId && session.razorpayOrderId !== orderId)) {
+    return res.status(400).json({ error: 'Payment signature verification failed.' });
+  }
+  const updated = await db.updateScheduledSession(session.id, {
+    paymentStatus: 'paid',
+    razorpayOrderId: orderId,
+    razorpayPaymentId: paymentId,
+    paidBy: req.user.username,
+    paidAt: Date.now(),
+  });
+  await db.addAuditLog('SESSION_PAID', req.user.username, session.id, `Paid ₹${session.priceInr} (${paymentId})`);
+  notifyUserPush(session.host, {
+    title: 'Paid Session Booked',
+    body: `@${req.user.username} paid ₹${session.priceInr} for "${session.title}"`,
+    tag: `ses-paid-${session.id}`,
+    url: `/?join=${session.joinCode}`,
+  }).catch(() => {});
+  res.json({ ok: true, session: updated });
+});
+
+app.post('/api/sessions/:id/start', requireAuth, async (req, res) => {
+  const session = await db.getScheduledSession(req.params.id);
+  if (!session) return res.status(404).json({ error: 'Session not found.' });
+  if (session.host !== req.user.username && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the host can start this session.' });
+  }
+  const updated = await db.updateScheduledSession(session.id, { status: 'live' });
+  if (session.guest) {
+    notifyUserPush(session.guest, {
+      title: 'Scheduled Call Is Live',
+      body: `@${session.host} started "${session.title}" — tap to join`,
+      tag: `ses-live-${session.id}`,
+      url: `/?join=${session.joinCode}`,
+    }).catch(() => {});
+  }
+  res.json({ ok: true, session: updated });
+});
+
+app.post('/api/sessions/:id/cancel', requireAuth, async (req, res) => {
+  const session = await db.getScheduledSession(req.params.id);
+  if (!session) return res.status(404).json({ error: 'Session not found.' });
+  if (session.host !== req.user.username && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the host or an admin can cancel this session.' });
+  }
+  const updated = await db.updateScheduledSession(session.id, { status: 'cancelled' });
+  res.json({ ok: true, session: updated });
+});
+
+app.delete('/api/sessions/:id', requireAuth, async (req, res) => {
+  const session = await db.getScheduledSession(req.params.id);
+  if (!session) return res.status(404).json({ error: 'Session not found.' });
+  if (session.host !== req.user.username && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the host or an admin can delete this session.' });
+  }
+  await db.deleteScheduledSession(session.id);
+  res.json({ ok: true });
+});
+
+// Admin: Provision / add verified member directly
+app.post('/api/admin/users', requireAuth, requireAdmin, async (req, res) => {
+  const { username, name, email, password, role = 'user' } = req.body || {};
+  const cleanUser = String(username || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanUser || cleanUser.length < 3) return res.status(400).json({ error: 'Username must be at least 3 characters.' });
+  if (!cleanEmail || !cleanEmail.includes('@')) return res.status(400).json({ error: 'A valid email address is required.' });
+  if (!password || String(password).length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  if (await db.findUserCI(cleanUser)) return res.status(409).json({ error: 'Username already exists.' });
+  if (await db.findUserByEmail(cleanEmail)) return res.status(409).json({ error: 'Email already registered.' });
+
+  const { salt, hash } = store.hashPassword(String(password));
+  const created = await db.createUser({
+    username: cleanUser,
+    name: String(name || cleanUser).trim().slice(0, 60),
+    email: cleanEmail,
+    passwordHash: hash,
+    salt,
+    role: role === 'admin' ? 'admin' : 'user',
+    emailVerified: true,
+    profileCompleted: true,
+    authProvider: 'admin',
+    friends: [],
+    incomingRequests: [],
+    outgoingRequests: [],
+    blockedUsers: [],
+    createdAt: Date.now(),
+  });
+  await db.addAuditLog('USER_PROVISIONED', req.user.username, cleanUser, `Added member (${created.role})`);
+  res.status(201).json({ ok: true, user: sanitize(created, { includeEmail: true }) });
+});
+
+// ─────────────────────────────────────────────
 app.get('/api/admin/overview', requireAuth, requireAdmin, async (req, res) => {
   const [allUsersRaw, roomsList, blockedWords, auditLogs, counts, roomCountsMap, sessionCountsMap, reports] = await Promise.all([
     db.listUsers(),
@@ -3291,15 +3697,35 @@ app.delete('/api/admin/users/:username', requireAuth, requireAdmin, async (req, 
 });
 
 app.post('/api/admin/rooms', requireAuth, requireAdmin, async (req, res) => {
-  const { name, isPrivate } = req.body || {};
+  const { name, isPrivate, isAnnouncement } = req.body || {};
   const clean = (name || '').trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-');
   if (!clean) return res.status(400).json({ error: 'Invalid room name.' });
   const existing = (await db.listRooms()).find((r) => r.name === clean);
   if (existing) return res.status(409).json({ error: 'Room already exists.' });
-  const roomsList = await db.ensureRoom(clean, Boolean(isPrivate), req.user.username);
-  await db.addAuditLog('ROOM_CREATE', req.user.username, clean, `Admin created #${clean}`);
-  broadcastToAll({ type: 'ROOMS_UPDATE', rooms: roomsList });
+  await db.ensureRoom(clean, Boolean(isPrivate), req.user.username);
+  if (isAnnouncement) {
+    await db.updateRoom(clean, { isAnnouncement: true });
+  }
+  const roomsList = await db.listRooms();
+  await db.addAuditLog(
+    'ROOM_CREATE',
+    req.user.username,
+    clean,
+    `Admin created #${clean}${isAnnouncement ? ' (announcement channel)' : ''}`
+  );
+  await broadcastRoomsSync();
   res.json({ ok: true, rooms: roomsList });
+});
+
+app.post('/api/admin/rooms/:room/announcement', requireAuth, requireAdmin, async (req, res) => {
+  const roomName = req.params.room;
+  const roomObj = await db.getRoom(roomName);
+  if (!roomObj) return res.status(404).json({ error: 'Room not found.' });
+  const nextVal = Boolean(req.body?.isAnnouncement);
+  await db.updateRoom(roomName, { isAnnouncement: nextVal });
+  await db.addAuditLog('ROOM_ANNOUNCEMENT_TOGGLE', req.user.username, roomName, nextVal ? 'Set read-only announcement channel' : 'Opened for member posts');
+  await broadcastRoomsSync();
+  res.json({ ok: true, room: roomName, isAnnouncement: nextVal });
 });
 
 app.delete('/api/admin/rooms/:room', requireAuth, requireAdmin, async (req, res) => {
@@ -3537,6 +3963,12 @@ wss.on('connection', (ws) => {
         const c = clients.get(ws);
         if (!c || !c.username || !c.room) return;
 
+        const roomObj = await db.getRoom(c.room);
+        if (roomObj?.isAnnouncement && c.role !== 'admin') {
+          sendTo(ws, { type: 'ERROR', error: 'Only admins can post in this announcement channel.' });
+          return;
+        }
+
         let textOut = data.text || '';
         let wasFiltered = false;
         if (!data.encrypted && textOut) {
@@ -3545,9 +3977,11 @@ wss.on('connection', (ws) => {
           wasFiltered = res.filtered;
         }
 
+        const now = Date.now();
+        const dSec = Number(roomObj?.disappearingSec || 0);
         const msg = {
           type: 'MESSAGE',
-          id: data.id || `${Date.now()}-${Math.random()}`,
+          id: data.id || `${now}-${Math.random()}`,
           room: c.room,
           sender: c.username,
           text: textOut,
@@ -3555,6 +3989,7 @@ wss.on('connection', (ws) => {
           ciphertext: data.ciphertext || null,
           iv: data.iv || null,
           file: data.file || null,
+          fileObjectKey: data.fileObjectKey || null,
           fileCiphertext: data.fileCiphertext || null,
           fileIv: data.fileIv || null,
           fileName: data.fileName || null,
@@ -3563,10 +3998,12 @@ wss.on('connection', (ws) => {
           isVoice: Boolean(data.isVoice),
           viewOnce: Boolean(data.viewOnce),
           viewedBy: [],
+          reactions: {},
+          expiresAt: dSec > 0 ? now + dSec * 1000 : null,
           replyTo: data.replyTo || null,
           forwarded: Boolean(data.forwarded),
           filtered: wasFiltered,
-          timestamp: Date.now(),
+          timestamp: now,
         };
 
         await db.pushRoomMessage(msg);
@@ -3577,6 +4014,9 @@ wss.on('connection', (ws) => {
         }
 
         broadcastToRoom(c.room, msg, ws);
+        if (msg.expiresAt) {
+          sendTo(ws, { type: 'MESSAGE_META', id: msg.id, expiresAt: msg.expiresAt });
+        }
         break;
       }
 
@@ -3605,9 +4045,11 @@ wss.on('connection', (ws) => {
           return;
         }
 
+        const now = Date.now();
+        const dmTimerSec = await db.getDmDisappearingSec(c.username, data.recipient);
         const dmMsg = {
           type: 'PRIVATE_MESSAGE',
-          id: data.id || `dm-${Date.now()}-${Math.random()}`,
+          id: data.id || `dm-${now}-${Math.random()}`,
           sender: c.username,
           recipient: data.recipient,
           encrypted: true,
@@ -3615,6 +4057,7 @@ wss.on('connection', (ws) => {
           iv: data.iv || '',
           senderPubKey: data.senderPubKey || null,
           recipientPubKey: data.recipientPubKey || null,
+          fileObjectKey: data.fileObjectKey || null,
           fileCiphertext: data.fileCiphertext || null,
           fileIv: data.fileIv || null,
           fileName: data.fileName || null,
@@ -3623,13 +4066,18 @@ wss.on('connection', (ws) => {
           isVoice: Boolean(data.isVoice),
           viewOnce: Boolean(data.viewOnce),
           viewedBy: [],
+          reactions: {},
+          expiresAt: dmTimerSec > 0 ? now + dmTimerSec * 1000 : null,
           replyTo: data.replyTo || null,
           forwarded: Boolean(data.forwarded),
-          timestamp: Date.now(),
+          timestamp: now,
         };
 
         await db.pushDmMessage(dmMsg);
         sendToUsername(data.recipient, dmMsg);
+        if (dmMsg.expiresAt) {
+          sendTo(ws, { type: 'MESSAGE_META', id: dmMsg.id, expiresAt: dmMsg.expiresAt });
+        }
         const senderSet = userSockets.get(c.username);
         if (senderSet) {
           for (const sWs of senderSet) {
@@ -3638,6 +4086,13 @@ wss.on('connection', (ws) => {
             }
           }
         }
+        // Web Push alert (never exposes plaintext)
+        notifyUserPush(data.recipient, {
+          title: `New message from @${c.username}`,
+          body: dmMsg.isVoice ? 'Sent a voice note' : (dmMsg.fileName ? 'Sent an encrypted attachment' : 'Sent an encrypted message'),
+          tag: `dm-${c.username}`,
+          url: '/',
+        }).catch(() => {});
         // Email notification (cooldown: max 1 email per 5 min per sender->recipient, never includes plaintext)
         if (canSendPrefEmail(recipientUser, 'messages')) {
           const cdKey = `${c.username}->${recipientUser.username}`;
@@ -3996,6 +4451,12 @@ wss.on('connection', (ws) => {
           isGroupAdd: call.participants.size > 1,
           room: data.room || c.room || null,
         });
+        notifyUserPush(target, {
+          title: `Incoming ${call.callType === 'video' ? 'video' : 'voice'} call`,
+          body: `@${c.username} is calling you`,
+          tag: `call-${call.id}`,
+          url: '/',
+        }).catch(() => {});
         break;
       }
 
@@ -4263,6 +4724,24 @@ wss.on('connection', (ws) => {
         }
         break;
       }
+
+      // ── In-call Shared Whiteboard & Live Polls (relayed to all active call participants) ──
+      case 'CALL_WHITEBOARD_DRAW':
+      case 'CALL_WHITEBOARD_CLEAR':
+      case 'CALL_POLL_CREATE':
+      case 'CALL_POLL_VOTE':
+      case 'CALL_POLL_CLOSE': {
+        const c = clients.get(ws);
+        if (!c || !c.username || !data.callId) return;
+        const call = activeCalls.get(data.callId);
+        if (!call || !call.participants.has(c.username)) return;
+        const out = { ...data, from: c.username };
+        for (const member of call.participants) {
+          if (member === c.username && (data.type === 'CALL_WHITEBOARD_DRAW')) continue;
+          sendToCallMember(call, member, out);
+        }
+        break;
+      }
     }
   });
 
@@ -4278,6 +4757,26 @@ wss.on('connection', (ws) => {
     clients.delete(ws);
   });
 });
+
+// Purge expired disappearing messages every 60 seconds and clean up R2/S3 blobs if used
+setInterval(async () => {
+  try {
+    const { expiredRoom, expiredDm } = await db.purgeExpiredMessages();
+    for (const m of expiredRoom) {
+      if (m.fileObjectKey && objectStorage.isConfigured()) {
+        objectStorage.deleteObject(m.fileObjectKey).catch(() => {});
+      }
+      broadcastToRoom(m.room, { type: 'MESSAGES_EXPIRED', scope: 'room', room: m.room, msgIds: [m.id] });
+    }
+    for (const m of expiredDm) {
+      if (m.fileObjectKey && objectStorage.isConfigured()) {
+        objectStorage.deleteObject(m.fileObjectKey).catch(() => {});
+      }
+      if (m.sender) sendToUsername(m.sender, { type: 'MESSAGES_EXPIRED', scope: 'dm', peer: m.recipient, msgIds: [m.id] });
+      if (m.recipient) sendToUsername(m.recipient, { type: 'MESSAGES_EXPIRED', scope: 'dm', peer: m.sender, msgIds: [m.id] });
+    }
+  } catch {}
+}, 60 * 1000);
 
 // Keep Render from spinning down — ping every 14 minutes
 const https = require('https');

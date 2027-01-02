@@ -128,6 +128,24 @@ export function MessageContextMenu({
         style={{ left, top }}
         onClick={(e) => e.stopPropagation()}
       >
+        {!isDeleted && (
+          <div className="mm-react-row">
+            {['👍', '❤️', '😂', '😮', '😢', '🔥'].map((emo) => {
+              const mine = Array.isArray(msg.reactions?.[emo]) && msg.reactions[emo].includes(myUsername);
+              return (
+                <button
+                  key={emo}
+                  type="button"
+                  className={`mm-react-btn ${mine ? 'active' : ''}`}
+                  onClick={() => fire(`react:${emo}`)}
+                  title={`React with ${emo}`}
+                >
+                  {emo}
+                </button>
+              );
+            })}
+          </div>
+        )}
         <button className="mm-item" onClick={() => fire('info')}>
           <IInfo /><span>Message info</span>
         </button>

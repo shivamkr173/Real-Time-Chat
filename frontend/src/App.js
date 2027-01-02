@@ -138,6 +138,25 @@ export default function App() {
   const [session, setSession] = useState(initialBoot.cached); // { token, user, rooms, blockedWords, room, keyBundle }
   const [view, setView] = useState('chat'); // 'chat' | 'admin'
   const [booting, setBooting] = useState(initialBoot.booting);
+  const [initialJoinCode, setInitialJoinCode] = useState(() => {
+    try {
+      const p = new URLSearchParams(window.location.search);
+      return p.get('join') ? p.get('join').trim().toUpperCase() : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const handleClearJoinCode = useCallback(() => {
+    setInitialJoinCode(null);
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('join')) {
+        url.searchParams.delete('join');
+        window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
+      }
+    } catch {}
+  }, []);
 
   const connectSocketSession = useCallback((token, room, publicKeyJwk) => {
     const payloads = [
@@ -395,6 +414,8 @@ export default function App() {
         initialBlockedWords={session.blockedWords}
         room={session.room}
         keyBundle={session.keyBundle}
+        initialJoinCode={initialJoinCode}
+        onClearJoinCode={handleClearJoinCode}
         onUserUpdate={handleUserUpdate}
         onSwitchRoom={handleRoomChange}
         onOpenAdmin={() => setView('admin')}

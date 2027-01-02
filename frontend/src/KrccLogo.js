@@ -1,9 +1,18 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { useBranding } from './branding';
 
-export default function KrccLogo({ size = 36, className = '', alt = 'KRCC', style }) {
+export default function KrccLogo({ size = 36, className = '', alt, style }) {
+  const { branding } = useBranding();
+  const customLogo = branding?.logoUrl || '';
   const [imgFailed, setImgFailed] = useState(false);
 
-  if (imgFailed) {
+  useEffect(() => {
+    setImgFailed(false);
+  }, [customLogo]);
+
+  const label = alt || branding?.shortName || 'KRCC';
+
+  if (imgFailed && !customLogo) {
     return (
       <svg
         width={size}
@@ -12,13 +21,12 @@ export default function KrccLogo({ size = 36, className = '', alt = 'KRCC', styl
         fill="none"
         className={className}
         style={{ display: 'block', flexShrink: 0, ...style }}
-        aria-label={alt}
+        aria-label={label}
       >
         <defs>
           <linearGradient id="krcc-fallback-grad" x1="14" y1="12" x2="50" y2="52" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#2dd4bf" />
-            <stop offset="55%" stopColor="#14b8a6" />
-            <stop offset="100%" stopColor="#0e7490" />
+            <stop offset="0%" stopColor={branding?.primaryColor || '#2dd4bf'} />
+            <stop offset="100%" stopColor={branding?.accentColor || '#0e7490'} />
           </linearGradient>
         </defs>
         <rect x="2" y="2" width="60" height="60" rx="15" fill="#141820" stroke="rgba(255,255,255,0.14)" strokeWidth="1.5" />
@@ -33,10 +41,10 @@ export default function KrccLogo({ size = 36, className = '', alt = 'KRCC', styl
 
   return (
     <img
-      src="/krcc-logo-192.png"
+      src={customLogo && !imgFailed ? customLogo : '/krcc-logo-192.png'}
       width={size}
       height={size}
-      alt={alt}
+      alt={label}
       className={className}
       draggable={false}
       onError={() => setImgFailed(true)}

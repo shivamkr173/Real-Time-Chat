@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import socket from './socket';
 import { apiFetch } from './api';
 import { IcoMonitor, IcoVolumeOff, IcoX, IcoBell } from './Icons';
+import { SharedWhiteboard, CallPollsPanel } from './CallCollabTools';
 import './GroupCall.css';
 
 // Fast reachable STUN defaults (removed dead openrelay.metered.ca which caused 10s+ hangs & black screens)
@@ -1909,7 +1910,40 @@ export function GroupCallOverlay({
   onEnableRingSound,
 }) {
   const [pipPos, setPipPos] = useState(null);
+  const [collabPanel, setCollabPanel] = useState(null); // null | 'whiteboard' | 'polls'
+  const [polls, setPolls] = useState([]);
   const dragRef = useRef(null);
+
+  useEffect(() => {
+    if (callState.status === 'idle') {
+      setCollabPanel(null);
+      setPolls([]);
+    }
+  }, [callState.status]);
+
+  useEffect(() => {
+    const cid = callState.callId;
+    if (!cid) return undefined;
+    const offCreate = socket.on('CALL_POLL_CREATE', (d) => {
+      if (d?.callId !== cid || !d.poll) return;
+      setPolls((prev) => (prev.some((p) => p.id === d.poll.id) ? prev : [d.poll, ...prev]));
+    });
+    const offVote = socket.on('CALL_POLL_VOTE', (d) => {
+      if (d?.callId !== cid || !d.pollId || !d.from) return;
+      setPolls((prev) => prev.map((p) => (
+        p.id === d.pollId ? { ...p, votes: { ...(p.votes || {}), [d.from]: d.optionId } } : p
+      )));
+    });
+    const offClose = socket.on('CALL_POLL_CLOSE', (d) => {
+      if (d?.callId !== cid || !d.pollId) return;
+      setPolls((prev) => prev.map((p) => (p.id === d.pollId ? { ...p, closed: true } : p)));
+    });
+    return () => {
+      offCreate();
+      offVote();
+      offClose();
+    };
+  }, [callState.callId]);
 
   const onPipPointerDown = (e) => {
     if (e.target.closest('button')) return;
@@ -2294,6 +2328,23 @@ export function GroupCallOverlay({
               </div>
             )}
 
+            {isActive && collabPanel === 'whiteboard' && (
+              <SharedWhiteboard
+                callId={callState.callId}
+                onClose={() => setCollabPanel(null)}
+              />
+            )}
+
+            {isActive && collabPanel === 'polls' && (
+              <CallPollsPanel
+                callId={callState.callId}
+                myUsername={myUsername}
+                polls={polls}
+                setPolls={setPolls}
+                onClose={() => setCollabPanel(null)}
+              />
+            )}
+
             <div className="gc-controls">
               <>
                   <button className={`gc-ctrl ${isMuted ? 'warn' : ''}`} onClick={onToggleMute} title={isMuted ? 'Unmute' : 'Mute'}>
@@ -2326,6 +2377,28 @@ export function GroupCallOverlay({
                       title={isScreenSharing ? 'Stop screen share' : 'Share screen'}
                     >
                       <ScreenShareIcon active={isScreenSharing} />
+                    </button>
+                  )}
+                  {isActive && (
+                    <button
+                      className={`gc-ctrl ${collabPanel === 'whiteboard' ? 'share-active' : ''}`}
+                      onClick={() => setCollabPanel((p) => (p === 'whiteboard' ? null : 'whiteboard'))}
+                      title="Shared Whiteboard"
+                    >
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                      </svg>
+                    </button>
+                  )}
+                  {isActive && (
+                    <button
+                      className={`gc-ctrl ${collabPanel === 'polls' ? 'share-active' : ''}`}
+                      onClick={() => setCollabPanel((p) => (p === 'polls' ? null : 'polls'))}
+                      title="Live Polls"
+                    >
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M18 20V10" /><path d="M12 20V4" /><path d="M6 20v-6" />
+                      </svg>
                     </button>
                   )}
                   <button className="gc-ctrl add" onClick={() => setShowAddModal(true)} title="Add friend to this call">

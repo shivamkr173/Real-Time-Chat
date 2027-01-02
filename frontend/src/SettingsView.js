@@ -25,7 +25,18 @@ import {
   IcoX,
   IcoCheck,
   IcoFile,
+  IcoDownload,
 } from './Icons';
+import {
+  subscribeWebPush,
+  unsubscribeWebPush,
+  getCurrentPushSubscription,
+  promptInstallApp,
+  canPromptInstall,
+  onInstallAvailability,
+  isIosDevice,
+  isStandalonePwa,
+} from './pwa';
 
 export default function SettingsView({
   initialSection = 'menu',
@@ -99,6 +110,58 @@ export default function SettingsView({
   const [loadingActivity, setLoadingActivity] = useState(false);
   const [wordDraft, setWordDraft] = useState('');
   const [savingSetting, setSavingSetting] = useState(false);
+  const [installReady, setInstallReady] = useState(() => canPromptInstall());
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushServerEnabled, setPushServerEnabled] = useState(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushError, setPushError] = useState('');
+
+  useEffect(() => onInstallAvailability(setInstallReady), []);
+
+  useEffect(() => {
+    getCurrentPushSubscription().then((s) => setPushSubscribed(Boolean(s)));
+    apiFetch('/api/push/config')
+      .then((res) => setPushServerEnabled(Boolean(res?.enabled)))
+      .catch(() => setPushServerEnabled(false));
+  }, []);
+
+  const handleTogglePush = async () => {
+    setPushBusy(true);
+    setPushError('');
+    try {
+      if (pushSubscribed) {
+        await unsubscribeWebPush(token);
+        setPushSubscribed(false);
+        showToast?.('Push notifications disabled on this device');
+      } else {
+        await subscribeWebPush(token);
+        setPushSubscribed(true);
+        showToast?.('Push notifications enabled!');
+      }
+    } catch (err) {
+      setPushError(err.message || 'Could not update push notifications.');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    setPushBusy(true);
+    setPushError('');
+    try {
+      await apiFetch('/api/push/test', { method: 'POST', token });
+      showToast?.('Test push notification sent!');
+    } catch (err) {
+      setPushError(err.message || 'Could not send test push.');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleInstallPwa = async () => {
+    const res = await promptInstallApp();
+    if (res?.outcome === 'accepted') showToast?.('App installed!');
+  };
 
   // 2FA management states
   const [tfaStep, setTfaStep] = useState('idle'); // 'idle' | 'enable-otp' | 'disable' | 'regen'
@@ -439,6 +502,12 @@ export default function SettingsView({
               <SettingsRow icon={IcoKeyRound} label="Password & security" onClick={() => { setPassErr(''); setPassMsg(''); setSection('password'); }} />
               <SettingsRow icon={IcoLaptop} label="Active sessions" value={sessions.length || ''} onClick={() => setSection('sessions')} />
               <SettingsRow icon={IcoBell} label="Email alerts" onClick={() => setSection('emailAlerts')} />
+              <SettingsRow
+                icon={IcoDownload}
+                label="App & push notifications"
+                badge={pushSubscribed ? 'ON' : (installReady ? 'INSTALL' : '')}
+                onClick={() => setSection('appPush')}
+              />
               {currentUser?.role === 'admin' && (
                 <SettingsRow icon={IcoShield} label="Admin Control Centre" onClick={onOpenAdmin} />
               )}
@@ -1040,6 +1109,74 @@ export default function SettingsView({
                   <span>Email when name, bio, DOB, gender, or avatar changes</span>
                 </div>
               </label>
+            </div>
+          </div>
+        )}
+        {section === 'appPush' && (
+          <div className="pp-tab-body pp-card">
+            <div className="modal-form" style={{ gap: 14 }}>
+              <div>
+                <h4 style={{ margin: '0 0 6px', fontSize: 15 }}>Web Push Notifications</h4>
+                <p style={{ fontSize: 12.5, color: '#949eb0', margin: 0, lineHeight: 1.5 }}>
+                  Receive alerts for new direct messages, incoming calls, and scheduled call invites even when the tab is closed.
+                </p>
+              </div>
+              {isIosDevice() && !isStandalonePwa() && (
+                <div className="e2ee-key-box" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+                  <strong style={{ fontSize: 12.5 }}>iPhone / iPad Instructions</strong>
+                  <span style={{ fontSize: 12, color: '#94a3b8', lineHeight: 1.45 }}>
+                    Apple requires Web Apps to be installed before Push works. Tap <strong>Share</strong> in Safari, choose <strong>Add to Home Screen</strong>, then open the app from your Home Screen and enable notifications here.
+                  </span>
+                </div>
+              )}
+              {pushServerEnabled === false && (
+                <div style={{ fontSize: 12, color: '#fbbf24', background: 'rgba(251,191,36,0.08)', border: '1px solid rgba(251,191,36,0.25)', padding: '9px 12px', borderRadius: 10 }}>
+                  Server VAPID keys are not configured yet. Add <code>VAPID_PUBLIC_KEY</code> and <code>VAPID_PRIVATE_KEY</code> in Render environment variables to activate live Web Push delivery.
+                </div>
+              )}
+              {pushError && (
+                <div style={{ fontSize: 12, color: '#f87171' }}>{pushError}</div>
+              )}
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`btn-sm ${pushSubscribed ? 'danger-outline' : 'green'}`}
+                  disabled={pushBusy}
+                  onClick={handleTogglePush}
+                >
+                  {pushBusy ? 'Working…' : (pushSubscribed ? 'Disable Push Notifications' : 'Enable Push Notifications')}
+                </button>
+                {pushSubscribed && (
+                  <button type="button" className="btn-sm cyan" disabled={pushBusy} onClick={handleTestPush}>
+                    Send Test Push
+                  </button>
+                )}
+              </div>
+
+              <div style={{ height: 1, background: 'rgba(255,255,255,0.07)', margin: '6px 0' }} />
+
+              <div>
+                <h4 style={{ margin: '0 0 6px', fontSize: 15 }}>Install as App (PWA)</h4>
+                <p style={{ fontSize: 12.5, color: '#949eb0', margin: '0 0 10px', lineHeight: 1.5 }}>
+                  {isStandalonePwa()
+                    ? 'You are already running the installed standalone app.'
+                    : 'Install to your phone or desktop Home Screen for full-screen launch and fast app switching.'}
+                </p>
+                {!isStandalonePwa() && (
+                  installReady ? (
+                    <button type="button" className="btn-sm cyan icon-chip" onClick={handleInstallPwa}>
+                      <IcoDownload size={14} />
+                      <span>Install App Now</span>
+                    </button>
+                  ) : (
+                    <span style={{ fontSize: 12, color: '#94a3b8' }}>
+                      {isIosDevice()
+                        ? 'Use Safari → Share → Add to Home Screen.'
+                        : 'Open your browser menu (⋮) and choose “Install app” or “Add to Home screen”.'}
+                    </span>
+                  )
+                )}
+              </div>
             </div>
           </div>
         )}

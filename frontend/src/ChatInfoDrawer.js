@@ -42,6 +42,8 @@ export default function ChatInfoDrawer({
   onVoiceCall,
   onVideoCall,
   onOpenProfile,
+  disappearingSec = 0,
+  onChangeDisappearing,
   showToast,
 }) {
   const [tab, setTab] = useState('media');
@@ -76,7 +78,9 @@ export default function ChatInfoDrawer({
   const title = isDm ? (peerProfile?.name || activeChat.peer) : `#${roomName}`;
   const subtitle = isDm
     ? `@${activeChat.peer}${peerProfile?.online ? ' · Online' : ''}`
-    : (roomObj?.isPrivate ? 'Private encrypted room' : 'Public chatroom');
+    : (roomObj?.isAnnouncement ? 'Announcement channel (admins only)' : (roomObj?.isPrivate ? 'Private encrypted room' : 'Public chatroom'));
+
+  const canEditTimer = isDm || Boolean(roomObj?.isRoomAdmin);
 
   return (
     <div className="cid-backdrop" onClick={onClose}>
@@ -152,6 +156,29 @@ export default function ChatInfoDrawer({
               <div className="cid-sec-sub">Verify SHA-256 fingerprint &amp; export transcript</div>
             </div>
           </button>
+        )}
+
+        {onChangeDisappearing && (
+          <div className="cid-timer-row">
+            <div>
+              <div className="cid-sec-title">Disappearing messages</div>
+              <div className="cid-sec-sub">
+                {canEditTimer ? 'Auto-delete new messages after timer' : 'Managed by room admins'}
+              </div>
+            </div>
+            <select
+              className="cid-timer-select"
+              value={Number(disappearingSec || 0)}
+              disabled={!canEditTimer}
+              onChange={(e) => onChangeDisappearing(Number(e.target.value))}
+            >
+              <option value={0}>Off</option>
+              <option value={60}>1 min</option>
+              <option value={3600}>1 hour</option>
+              <option value={86400}>24 hours</option>
+              <option value={604800}>7 days</option>
+            </select>
+          </div>
         )}
 
         <div className="cid-tabs">

@@ -5,12 +5,14 @@ import { ensureKeyPair } from './crypto';
 import { IcoLock } from './Icons';
 import KrccLogo from './KrccLogo';
 import LegalModal from './LegalModal';
+import { useBranding } from './branding';
 import './Login.css';
 
 const PRESET_ROOMS = ['general', 'dev-talk', 'design', 'gaming', 'random'];
 const GENDERS = ['Male', 'Female', 'Other', 'Prefer not to say'];
 
 export default function Login({ onLogin }) {
+  const { branding } = useBranding();
   // mode: 'login' | 'register' | 'verify' | 'forgot' | 'reset'
   const [mode, setMode] = useState('login');
 
@@ -442,7 +444,7 @@ export default function Login({ onLogin }) {
           <div className="brand-icon">
             <KrccLogo size={38} />
           </div>
-          <span className="brand-name">KRCC</span>
+          <span className="brand-name">{branding?.shortName || 'KRCC'}</span>
           <span className={`conn-pill ${connected ? 'on' : 'off'}`}>
             <span className="conn-dot" />
             {connected ? 'live' : 'connecting'}

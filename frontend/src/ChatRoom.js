@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import socket from './socket';
-import { apiFetch } from './api';
+import { apiFetch, API_URL } from './api';
 import { deriveSharedKey, deriveRoomKey, encryptText, decryptText, getLocalPrivateKeys } from './crypto';
 import PostsPanel from './PostsPanel';
 import { PostComposer, PostCard } from './PostCard';
@@ -19,6 +19,7 @@ import SafetyNumberModal from './SafetyNumberModal';
 import ChatInfoDrawer from './ChatInfoDrawer';
 import LegalModal from './LegalModal';
 import ReportModal from './ReportModal';
+import SessionsPanel from './SessionsPanel';
 import {
   IcoLock,
   IcoUsers,
@@ -246,6 +247,7 @@ function Message({
   selected,
   onToggleSelect,
   highlighted,
+  onReact,
 }) {
   const audioRef = useRef(null);
   const lpTimer = useRef(null);
@@ -495,6 +497,9 @@ function Message({
                 <IcoLock size={10} /> {msg.peer || msg.recipient ? 'ENC' : 'E2EE'}
               </button>
             )}
+            {msg.expiresAt && !isDeleted && (
+              <span className="msg-flag" title={`Expires ${new Date(msg.expiresAt).toLocaleString('en-GB')}`}>⏱</span>
+            )}
             <span className="msg-time">{fmtTime(msg.timestamp)}</span>
             {isOwn && !isDeleted && (
               <span
@@ -507,6 +512,27 @@ function Message({
             )}
           </div>
         </div>
+        {!isDeleted && msg.reactions && Object.keys(msg.reactions).length > 0 && (
+          <div className={`msg-reactions-row ${isOwn ? 'own' : ''}`}>
+            {Object.entries(msg.reactions).map(([emoji, users]) => {
+              const arr = Array.isArray(users) ? users : [];
+              if (!arr.length) return null;
+              const mine = arr.includes(myUsername);
+              return (
+                <button
+                  key={emoji}
+                  type="button"
+                  className={`msg-react-pill ${mine ? 'active' : ''}`}
+                  onClick={(e) => { e.stopPropagation(); onReact?.(msg, emoji); }}
+                  title={arr.join(', ')}
+                >
+                  <span>{emoji}</span>
+                  <span>{arr.length}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -522,6 +548,8 @@ export default function ChatRoom({
   initialBlockedWords,
   room,
   keyBundle,
+  initialJoinCode = null,
+  onClearJoinCode,
   onUserUpdate,
   onSwitchRoom,
   onOpenAdmin,
@@ -533,6 +561,52 @@ export default function ChatRoom({
   const [activeChat, setActiveChat] = useState({ type: 'room', name: room });
   const [roomsList, setRoomsList] = useState(initialRooms || []);
   const [blockedWords, setBlockedWords] = useState(initialBlockedWords || []);
+  const [showSessions, setShowSessions] = useState(Boolean(initialJoinCode));
+  const [disappearingSec, setDisappearingSec] = useState(0);
+  const storageConfiguredRef = useRef(false);
+
+  useEffect(() => {
+    if (initialJoinCode) setShowSessions(true);
+  }, [initialJoinCode]);
+
+  useEffect(() => {
+    apiFetch('/api/storage/status', { token })
+      .then((res) => { storageConfiguredRef.current = Boolean(res?.configured); })
+      .catch(() => {});
+  }, [token]);
+
+  useEffect(() => {
+    const scope = activeChat.type === 'dm' ? 'dm' : 'room';
+    const target = activeChat.type === 'dm' ? activeChat.peer : room;
+    if (!target) return;
+    apiFetch(`/api/chat/disappearing?scope=${scope}&target=${encodeURIComponent(target)}`, { token })
+      .then((res) => setDisappearingSec(Number(res?.seconds || 0)))
+      .catch(() => {});
+  }, [activeChat, room, token]);
+
+  // Client-side sweep so disappearing messages vanish live as soon as expiresAt passes
+  useEffect(() => {
+    const t = setInterval(() => {
+      const now = Date.now();
+      setRoomMessages((prev) => (prev.some((m) => m.expiresAt && m.expiresAt <= now)
+        ? prev.filter((m) => !m.expiresAt || m.expiresAt > now)
+        : prev));
+      setDmMessages((prev) => {
+        let changed = false;
+        const next = {};
+        for (const [k, list] of Object.entries(prev)) {
+          if (list.some((m) => m.expiresAt && m.expiresAt <= now)) {
+            next[k] = list.filter((m) => !m.expiresAt || m.expiresAt > now);
+            changed = true;
+          } else {
+            next[k] = list;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 15000);
+    return () => clearInterval(t);
+  }, []);
 
   // Messages per room & per DM peer
   const [roomMessages, setRoomMessages] = useState([]);
@@ -738,6 +812,23 @@ export default function ChatRoom({
     let plainText = '';
     let plainFile = null;
 
+    let resolvedFileCipher = d.fileCiphertext || null;
+    if (!resolvedFileCipher && d.fileObjectKey && d.fileIv) {
+      try {
+        const resp = await fetch(`${API_URL}/api/storage/object/${encodeURIComponent(d.fileObjectKey)}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (resp.ok) {
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          let bin = '';
+          for (let i = 0; i < buf.length; i += 0x8000) {
+            bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+          }
+          resolvedFileCipher = btoa(bin);
+        }
+      } catch {}
+    }
+
     if (myPrivKeys.length && candidatePeerKeys.length) {
       let decryptedAny = false;
       for (const priv of myPrivKeys) {
@@ -751,8 +842,8 @@ export default function ChatRoom({
               t = await decryptText(sharedKey, d.ciphertext, d.iv);
               if (t === null) continue;
             }
-            if (d.fileCiphertext && d.fileIv) {
-              f = await decryptText(sharedKey, d.fileCiphertext, d.fileIv);
+            if (resolvedFileCipher && d.fileIv) {
+              f = await decryptText(sharedKey, resolvedFileCipher, d.fileIv);
               if (!d.ciphertext && f === null) continue;
             }
             plainText = t || '';
@@ -816,9 +907,25 @@ export default function ChatRoom({
       return { ...m, text: '[Locked Private Room — enter passphrase above to decrypt]', file: null };
     }
     const text = m.ciphertext && m.iv ? (await decryptText(rKey, m.ciphertext, m.iv)) || '[Wrong passphrase]' : '';
-    const file = m.fileCiphertext && m.fileIv ? await decryptText(rKey, m.fileCiphertext, m.fileIv) : null;
+    let resolvedFileCipher = m.fileCiphertext || null;
+    if (!resolvedFileCipher && m.fileObjectKey && m.fileIv) {
+      try {
+        const resp = await fetch(`${API_URL}/api/storage/object/${encodeURIComponent(m.fileObjectKey)}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (resp.ok) {
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          let bin = '';
+          for (let i = 0; i < buf.length; i += 0x8000) {
+            bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+          }
+          resolvedFileCipher = btoa(bin);
+        }
+      } catch {}
+    }
+    const file = resolvedFileCipher && m.fileIv ? await decryptText(rKey, resolvedFileCipher, m.fileIv) : null;
     return { ...m, text, file };
-  }, [roomPasskeys, room]);
+  }, [roomPasskeys, room, token]);
 
   // Sync room prop changes
   useEffect(() => {
@@ -987,9 +1094,58 @@ export default function ChatRoom({
           .then((res) => setMyPosts(res.posts || []))
           .catch(() => {});
       }),
+      socket.on('MESSAGE_REACTION', (d) => {
+        if (!d?.msgId) return;
+        if (d.scope === 'dm') {
+          const peer = d.peer || d.target;
+          if (!peer) return;
+          setDmMessages((prev) => {
+            const list = prev[peer];
+            if (!list) return prev;
+            return { ...prev, [peer]: list.map((m) => (m.id === d.msgId ? { ...m, reactions: d.reactions || {} } : m)) };
+          });
+        } else {
+          setRoomMessages((prev) => prev.map((m) => (m.id === d.msgId ? { ...m, reactions: d.reactions || {} } : m)));
+        }
+      }),
+      socket.on('MESSAGES_EXPIRED', (d) => {
+        const ids = new Set(d?.msgIds || []);
+        if (!ids.size) return;
+        if (d.scope === 'dm' && d.peer) {
+          setDmMessages((prev) => {
+            const list = prev[d.peer];
+            if (!list) return prev;
+            return { ...prev, [d.peer]: list.filter((m) => !ids.has(m.id)) };
+          });
+        } else {
+          setRoomMessages((prev) => prev.filter((m) => !ids.has(m.id)));
+        }
+      }),
+      socket.on('DISAPPEARING_UPDATE', (d) => {
+        if (d?.scope === 'dm') {
+          if (d.peer === activeChat.peer || d.from === activeChat.peer) {
+            setDisappearingSec(Number(d.seconds || 0));
+          }
+        } else if (d?.room === room) {
+          setDisappearingSec(Number(d.seconds || 0));
+        }
+      }),
+      socket.on('MESSAGE_META', (d) => {
+        if (!d?.id || !d?.expiresAt) return;
+        setRoomMessages((prev) => prev.map((m) => (m.id === d.id ? { ...m, expiresAt: d.expiresAt } : m)));
+        setDmMessages((prev) => {
+          const next = { ...prev };
+          for (const k of Object.keys(next)) {
+            if (next[k].some((m) => m.id === d.id)) {
+              next[k] = next[k].map((m) => (m.id === d.id ? { ...m, expiresAt: d.expiresAt } : m));
+            }
+          }
+          return next;
+        });
+      }),
     ];
     return () => offs.forEach((o) => o());
-  }, [room, username, token, decryptDmItem, decryptRoomItem, onSwitchRoom, showToast]);
+  }, [room, username, token, activeChat.peer, decryptDmItem, decryptRoomItem, onSwitchRoom, showToast]);
 
   // Auto-resync missed messages, threads, rooms, groups, calls & notifications after any reconnect
   const hasConnectedOnceRef = useRef(false);
@@ -1446,8 +1602,49 @@ export default function ChatRoom({
     setSelectedIds((prev) => (prev.includes(msgId) ? prev.filter((id) => id !== msgId) : [...prev, msgId]));
   };
 
+  const handleReactMessage = async (msg, emoji) => {
+    if (!msg?.id || !emoji) return;
+    const { scope, target } = getScopeTarget();
+    patchLocalMessage(msg.id, (m) => {
+      const reactions = (m.reactions && typeof m.reactions === 'object') ? { ...m.reactions } : {};
+      const set = new Set(Array.isArray(reactions[emoji]) ? reactions[emoji] : []);
+      if (set.has(username)) set.delete(username);
+      else set.add(username);
+      if (set.size > 0) reactions[emoji] = [...set];
+      else delete reactions[emoji];
+      return { ...m, reactions };
+    });
+    try {
+      await apiFetch('/api/messages/react', {
+        method: 'POST',
+        token,
+        body: { scope, target, msgId: msg.id, emoji },
+      });
+    } catch (err) {
+      showToast?.(err.message || 'Could not react to message.');
+    }
+  };
+
+  const handleChangeDisappearing = async (seconds) => {
+    const { scope, target } = getScopeTarget();
+    try {
+      await apiFetch('/api/chat/disappearing', {
+        method: 'POST',
+        token,
+        body: { scope, target, seconds },
+      });
+      setDisappearingSec(seconds);
+      showToast(seconds === 0 ? 'Disappearing messages turned off' : `New messages will disappear after ${seconds >= 86400 ? `${Math.round(seconds / 86400)}d` : seconds >= 3600 ? `${Math.round(seconds / 3600)}h` : `${Math.round(seconds / 60)}m`}`);
+    } catch (err) {
+      showToast(err.message || 'Could not update disappearing timer.');
+    }
+  };
+
   const handleMessageAction = async (action, msg) => {
     const { scope, target } = getScopeTarget();
+    if (typeof action === 'string' && action.startsWith('react:')) {
+      return handleReactMessage(msg, action.slice(6));
+    }
     if (action === 'info') return setInfoMsg(msg);
     if (action === 'reply') {
       const snippet = (msg.text || '').slice(0, 100);
@@ -1787,11 +1984,26 @@ export default function ChatRoom({
       if (!keyBundle?.privateKeyJwk || !peerPubKey) return alert('Missing E2EE key.');
       const sharedKey = await deriveSharedKey(keyBundle.privateKeyJwk, peerPubKey);
       const encFile = await encryptText(sharedKey, dataUrl);
+      let fileObjectKey = null;
+      let sendCiphertext = encFile.ciphertext;
+      if (storageConfiguredRef.current) {
+        try {
+          const up = await apiFetch('/api/storage/upload', {
+            method: 'POST',
+            token,
+            body: { ciphertextBase64: encFile.ciphertext, scope: 'dm' },
+          });
+          if (up?.objectKey) {
+            fileObjectKey = up.objectKey;
+            sendCiphertext = null;
+          }
+        } catch {}
+      }
       const msgId = `dm-${Date.now()}-${Math.random()}`;
       const now = Date.now();
       const localMsg = {
         id: msgId, sender: username, recipient: peer, text: '',
-        file: dataUrl, fileName, fileType, fileSize, isVoice,
+        file: dataUrl, fileObjectKey, fileName, fileType, fileSize, isVoice,
         viewOnce: isVo, viewedBy: [],
         encrypted: true, ciphertext: encFile.ciphertext, iv: encFile.iv, timestamp: now,
       };
@@ -1806,16 +2018,31 @@ export default function ChatRoom({
       });
       socket.send({
         type: 'PRIVATE_MESSAGE', id: msgId, recipient: peer,
-        fileCiphertext: encFile.ciphertext, fileIv: encFile.iv,
+        fileObjectKey, fileCiphertext: sendCiphertext, fileIv: encFile.iv,
         fileName, fileType, fileSize, isVoice, viewOnce: isVo,
         senderPubKey: keyBundle.publicKeyJwk, recipientPubKey: peerPubKey,
       });
     } else if (isPrivateRoom) {
       if (!activeRoomKey) return alert('Unlock private room first.');
       const encFile = await encryptText(activeRoomKey, dataUrl);
+      let fileObjectKey = null;
+      let sendCiphertext = encFile.ciphertext;
+      if (storageConfiguredRef.current) {
+        try {
+          const up = await apiFetch('/api/storage/upload', {
+            method: 'POST',
+            token,
+            body: { ciphertextBase64: encFile.ciphertext, scope: 'room' },
+          });
+          if (up?.objectKey) {
+            fileObjectKey = up.objectKey;
+            sendCiphertext = null;
+          }
+        } catch {}
+      }
       const msgId = `own-${Date.now()}`;
-      setRoomMessages((p) => [...p, { id: msgId, sender: username, text: '', file: dataUrl, fileName, fileType, fileSize, isVoice, viewOnce: isVo, viewedBy: [], encrypted: true, timestamp: Date.now() }]);
-      socket.send({ type: 'MESSAGE', id: msgId, room, encrypted: true, fileCiphertext: encFile.ciphertext, fileIv: encFile.iv, fileName, fileType, fileSize, isVoice, viewOnce: isVo });
+      setRoomMessages((p) => [...p, { id: msgId, sender: username, text: '', file: dataUrl, fileObjectKey, fileName, fileType, fileSize, isVoice, viewOnce: isVo, viewedBy: [], encrypted: true, timestamp: Date.now() }]);
+      socket.send({ type: 'MESSAGE', id: msgId, room, encrypted: true, fileObjectKey, fileCiphertext: sendCiphertext, fileIv: encFile.iv, fileName, fileType, fileSize, isVoice, viewOnce: isVo });
     } else {
       const msgId = `own-${Date.now()}`;
       const msg = { sender: username, text: '', timestamp: Date.now(), id: msgId, file: dataUrl, fileName, fileType, fileSize, isVoice, viewOnce: isVo, viewedBy: [] };
@@ -2380,8 +2607,23 @@ export default function ChatRoom({
         onVoiceCall={handleVoiceCall}
         onVideoCall={handleVideoCall}
         onOpenProfile={openUserProfile}
+        disappearingSec={disappearingSec}
+        onChangeDisappearing={handleChangeDisappearing}
         showToast={showToast}
       />
+
+      {showSessions && (
+        <SessionsPanel
+          token={token}
+          currentUser={currentUser}
+          friends={friends}
+          initialJoinCode={initialJoinCode}
+          onClearJoinCode={onClearJoinCode}
+          onStartCallWithPeer={(peer, mode) => startCall(peer, mode)}
+          onClose={() => setShowSessions(false)}
+          showToast={showToast}
+        />
+      )}
 
       {ctxMenu && (
         <MessageContextMenu
@@ -2795,6 +3037,14 @@ export default function ChatRoom({
           <div className="nav-rail-bottom">
             <button
               type="button"
+              className={`rail-btn ${showSessions ? 'active' : ''}`}
+              onClick={() => setShowSessions(true)}
+              title="Scheduled Calls & Paid 1:1 Sessions"
+            >
+              <IcoVideo size={19} />
+            </button>
+            <button
+              type="button"
               className="rail-btn rail-cmdk-btn"
               onClick={() => setShowCmdK(true)}
               title="Quick Command Palette (Ctrl+K / ⌘K)"
@@ -2868,6 +3118,14 @@ export default function ChatRoom({
                         <span className="room-hash"><IcoHash size={14} /></span>
                         <span className="room-name">{room}</span>
                         {isPrivateRoom && <span className="e2ee-pill icon-chip"><IcoLock size={11} /><span className="e2ee-pill-text">Encrypted</span></span>}
+                        {roomsList.find((r) => r.name === room)?.isAnnouncement && (
+                          <span className="e2ee-pill icon-chip"><IcoBell size={11} /><span className="e2ee-pill-text">Announcements</span></span>
+                        )}
+                        {disappearingSec > 0 && (
+                          <span className="e2ee-pill icon-chip" title="Disappearing messages active">
+                            ⏱ <span className="e2ee-pill-text">{disappearingSec >= 86400 ? `${Math.round(disappearingSec / 86400)}d` : disappearingSec >= 3600 ? `${Math.round(disappearingSec / 3600)}h` : `${Math.round(disappearingSec / 60)}m`}</span>
+                          </span>
+                        )}
                       </>
                     )}
                   </div>
@@ -2987,6 +3245,12 @@ export default function ChatRoom({
                           onClick={() => { setShowMoreMenu(false); setInConversation(false); setMainTab('messages'); setMsgFolder('calls'); fetchCallLogs(); }}
                         >
                           <IcoPhone size={14} /> Call History
+                        </button>
+                        <button
+                          className="hdr-more-item icon-chip"
+                          onClick={() => { setShowMoreMenu(false); setShowSessions(true); }}
+                        >
+                          <IcoVideo size={14} /> Scheduled Calls &amp; Sessions
                         </button>
                         {currentUser.role === 'admin' && (
                           <button
@@ -3578,6 +3842,7 @@ export default function ChatRoom({
                         selected={selectedIds.includes(msg.id)}
                         onToggleSelect={toggleSelectMsg}
                         highlighted={flashMsgId === msg.id}
+                        onReact={handleReactMessage}
                       />
                     );
                   })}
@@ -3661,6 +3926,16 @@ export default function ChatRoom({
 
           {/* Composer Footer (shown only inside an active chat) */}
           {showActiveConversation && !selectMode && (
+            activeChat.type === 'room' &&
+            roomsList.find((r) => r.name === room)?.isAnnouncement &&
+            currentUser.role !== 'admin' ? (
+              <footer className={`chat-footer ${!inConversation ? 'hide-on-mobile' : ''}`}>
+                <div className="announcement-readonly-bar icon-chip">
+                  <IcoBell size={14} />
+                  <span>Only admins can post in this announcement channel. You can still react to messages.</span>
+                </div>
+              </footer>
+            ) : (
             <footer className={`chat-footer ${!inConversation ? 'hide-on-mobile' : ''}`}>
               {editingMsg && (
                 <div className="compose-context-bar edit">
@@ -3756,6 +4031,7 @@ export default function ChatRoom({
                 </button>
               </div>
             </footer>
+            )
           )}
 
           {/* Instagram-style Mobile Bottom Navigation Bar (hidden while typing inside an active chat) */}

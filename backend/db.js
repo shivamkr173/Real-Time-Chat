@@ -55,6 +55,7 @@ const userSchema = new mongoose.Schema({
   incomingRequests: { type: [String], default: [] },
   outgoingRequests: { type: [String], default: [] },
   searchHistory: { type: mongoose.Schema.Types.Mixed, default: () => [] },
+  pushSubscriptions: { type: mongoose.Schema.Types.Mixed, default: () => [] },
   createdAt: { type: Number, default: () => Date.now() },
   lastSeen: { type: Number, default: () => Date.now() },
 });
@@ -72,6 +73,8 @@ const sessionSchema = new mongoose.Schema({
 const roomSchema = new mongoose.Schema({
   name: { type: String, required: true, unique: true },
   isPrivate: { type: Boolean, default: false },
+  isAnnouncement: { type: Boolean, default: false },
+  disappearingSec: { type: Number, default: 0 },
   createdBy: { type: String, default: 'system' },
   joinCode: { type: String, default: null, index: true },
   approvedMembers: { type: [String], default: [] },
@@ -87,6 +90,7 @@ const roomMessageSchema = new mongoose.Schema({
   ciphertext: { type: String, default: null },
   iv: { type: String, default: null },
   file: { type: String, default: null },
+  fileObjectKey: { type: String, default: null },
   fileCiphertext: { type: String, default: null },
   fileIv: { type: String, default: null },
   fileName: { type: String, default: null },
@@ -95,6 +99,8 @@ const roomMessageSchema = new mongoose.Schema({
   isVoice: { type: Boolean, default: false },
   viewOnce: { type: Boolean, default: false },
   viewedBy: { type: [String], default: [] },
+  reactions: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+  expiresAt: { type: Number, default: null, index: true },
   filtered: { type: Boolean, default: false },
   replyTo: { type: mongoose.Schema.Types.Mixed, default: null },
   forwarded: { type: Boolean, default: false },
@@ -121,6 +127,7 @@ const dmMessageSchema = new mongoose.Schema({
   iv: { type: String, default: '' },
   senderPubKey: { type: mongoose.Schema.Types.Mixed, default: null },
   recipientPubKey: { type: mongoose.Schema.Types.Mixed, default: null },
+  fileObjectKey: { type: String, default: null },
   fileCiphertext: { type: String, default: null },
   fileIv: { type: String, default: null },
   fileName: { type: String, default: null },
@@ -129,6 +136,8 @@ const dmMessageSchema = new mongoose.Schema({
   isVoice: { type: Boolean, default: false },
   viewOnce: { type: Boolean, default: false },
   viewedBy: { type: [String], default: [] },
+  reactions: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+  expiresAt: { type: Number, default: null, index: true },
   replyTo: { type: mongoose.Schema.Types.Mixed, default: null },
   forwarded: { type: Boolean, default: false },
   edited: { type: Boolean, default: false },
@@ -257,6 +266,29 @@ const reportSchema = new mongoose.Schema({
   createdAt: { type: Number, default: () => Date.now(), index: true },
 });
 
+const scheduledSessionSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  title: { type: String, required: true },
+  description: { type: String, default: '' },
+  host: { type: String, required: true, index: true },
+  guest: { type: String, default: null, index: true },
+  isPublic: { type: Boolean, default: false },
+  startsAt: { type: Number, required: true, index: true },
+  durationMin: { type: Number, default: 30 },
+  priceInr: { type: Number, default: 0 },
+  currency: { type: String, default: 'INR' },
+  joinCode: { type: String, required: true, unique: true, index: true },
+  roomName: { type: String, default: null },
+  status: { type: String, enum: ['scheduled', 'live', 'completed', 'cancelled'], default: 'scheduled', index: true },
+  paymentRequired: { type: Boolean, default: false },
+  paymentStatus: { type: String, enum: ['free', 'pending', 'paid'], default: 'free' },
+  razorpayOrderId: { type: String, default: null },
+  razorpayPaymentId: { type: String, default: null },
+  paidBy: { type: String, default: null },
+  paidAt: { type: Number, default: null },
+  createdAt: { type: Number, default: () => Date.now() },
+});
+
 const UserModel = mongoose.model('User', userSchema);
 const SessionModel = mongoose.model('Session', sessionSchema);
 const RoomModel = mongoose.model('Room', roomSchema);
@@ -271,6 +303,7 @@ const CapsuleModel = mongoose.model('Capsule', capsuleSchema);
 const GroupModel = mongoose.model('Group', groupSchema);
 const GroupMessageModel = mongoose.model('GroupMessage', groupMessageSchema);
 const ReportModel = mongoose.model('Report', reportSchema);
+const ScheduledSessionModel = mongoose.model('ScheduledSession', scheduledSessionSchema);
 
 function normalizeMongoUri(raw) {
   const m = (raw || '').trim().match(/^(mongodb(?:\+srv)?:\/\/)([^:]+):(.*)@([^@\/]+)(\/.*)?$/);
@@ -598,12 +631,16 @@ async function deleteRoom(name) {
 }
 
 async function getRoomHistory(room, limit = 150) {
+  const now = Date.now();
   if (mongoConnected) {
-    const docs = await RoomMessageModel.find({ room }).sort({ timestamp: -1 }).limit(limit).lean();
+    const docs = await RoomMessageModel.find({
+      room,
+      $or: [{ expiresAt: null }, { expiresAt: { $exists: false } }, { expiresAt: { $gt: now } }],
+    }).sort({ timestamp: -1 }).limit(limit).lean();
     return docs.reverse();
   }
   const db = store.getDb();
-  return (db.roomHistory[room] || []).slice(-limit);
+  return (db.roomHistory[room] || []).filter((m) => !m.expiresAt || m.expiresAt > now).slice(-limit);
 }
 
 async function pushRoomMessage(msg) {
@@ -624,8 +661,12 @@ async function pushRoomMessage(msg) {
 async function getDmHistory(userA, userB, limit = 500, before = null) {
   const dmKey = store.getDmKey(userA, userB);
   const safeLimit = Math.max(1, Math.min(Number(limit) || 500, 2000));
+  const now = Date.now();
   if (mongoConnected) {
-    const query = { dmKey };
+    const query = {
+      dmKey,
+      $or: [{ expiresAt: null }, { expiresAt: { $exists: false } }, { expiresAt: { $gt: now } }],
+    };
     if (before && Number.isFinite(Number(before))) {
       query.timestamp = { $lt: Number(before) };
     }
@@ -633,7 +674,7 @@ async function getDmHistory(userA, userB, limit = 500, before = null) {
     return docs.reverse();
   }
   const db = store.getDb();
-  let list = db.dmHistory[dmKey] || [];
+  let list = (db.dmHistory[dmKey] || []).filter((m) => !m.expiresAt || m.expiresAt > now);
   if (before && Number.isFinite(Number(before))) {
     list = list.filter((m) => m.timestamp < Number(before));
   }
@@ -1378,6 +1419,272 @@ async function updateReportStatus(id, status, reviewedBy) {
   return db.reports[idx];
 }
 
+// ── White-Label Branding ──
+const DEFAULT_BRANDING = {
+  appName: 'KRCC Chat',
+  shortName: 'KRCC',
+  tagline: 'Private Real-Time Messaging',
+  logoUrl: '',
+  primaryColor: '#2dd4bf',
+  accentColor: '#14b8a6',
+  supportEmail: '',
+  updatedAt: 0,
+  updatedBy: null,
+};
+
+async function getBranding() {
+  if (mongoConnected) {
+    const doc = await SettingModel.findOne({ key: 'branding' }).lean();
+    return { ...DEFAULT_BRANDING, ...(doc?.value || {}) };
+  }
+  const db = store.getDb();
+  return { ...DEFAULT_BRANDING, ...(db.branding || {}) };
+}
+
+async function setBranding(patch = {}, updatedBy = null) {
+  const cur = await getBranding();
+  const safeHex = (v, fallback) => (/^#[0-9a-fA-F]{6}$/.test(String(v || '').trim()) ? String(v).trim() : fallback);
+  const next = {
+    appName: String(patch.appName ?? cur.appName).trim().slice(0, 48) || DEFAULT_BRANDING.appName,
+    shortName: String(patch.shortName ?? cur.shortName).trim().slice(0, 16) || DEFAULT_BRANDING.shortName,
+    tagline: String(patch.tagline ?? cur.tagline).trim().slice(0, 120),
+    logoUrl: String(patch.logoUrl ?? cur.logoUrl).trim().slice(0, 500000),
+    primaryColor: safeHex(patch.primaryColor, cur.primaryColor || DEFAULT_BRANDING.primaryColor),
+    accentColor: safeHex(patch.accentColor, cur.accentColor || DEFAULT_BRANDING.accentColor),
+    supportEmail: String(patch.supportEmail ?? cur.supportEmail).trim().slice(0, 120),
+    updatedAt: Date.now(),
+    updatedBy: updatedBy || cur.updatedBy || null,
+  };
+  if (mongoConnected) {
+    await SettingModel.findOneAndUpdate(
+      { key: 'branding' },
+      { $set: { key: 'branding', value: next } },
+      { upsert: true }
+    );
+    return next;
+  }
+  const db = store.getDb();
+  db.branding = next;
+  store.saveDb();
+  return next;
+}
+
+// ── Web Push Subscriptions ──
+async function addPushSubscription(username, subscription) {
+  if (!username || !subscription?.endpoint) return [];
+  const clean = {
+    endpoint: String(subscription.endpoint),
+    expirationTime: subscription.expirationTime || null,
+    keys: subscription.keys || {},
+    createdAt: Date.now(),
+  };
+  const user = await findUser(username);
+  if (!user) return [];
+  const list = Array.isArray(user.pushSubscriptions) ? user.pushSubscriptions : [];
+  const filtered = list.filter((s) => s && s.endpoint !== clean.endpoint);
+  const next = [clean, ...filtered].slice(0, 10);
+  await updateUser(username, { pushSubscriptions: next });
+  return next;
+}
+
+async function removePushSubscription(username, endpoint) {
+  const user = await findUser(username);
+  if (!user) return [];
+  const list = Array.isArray(user.pushSubscriptions) ? user.pushSubscriptions : [];
+  const next = endpoint ? list.filter((s) => s && s.endpoint !== endpoint) : [];
+  await updateUser(username, { pushSubscriptions: next });
+  return next;
+}
+
+// ── Disappearing Message Timers (DM threads) ──
+const ALLOWED_DISAPPEARING_SECS = [0, 60, 3600, 86400, 604800];
+
+async function getDmDisappearingSec(userA, userB) {
+  const dmKey = store.getDmKey(userA, userB);
+  if (mongoConnected) {
+    const doc = await SettingModel.findOne({ key: 'dm_disappearing_timers' }).lean();
+    return Number(doc?.value?.[dmKey] || 0);
+  }
+  const db = store.getDb();
+  return Number(db.dmDisappearingTimers?.[dmKey] || 0);
+}
+
+async function setDmDisappearingSec(userA, userB, seconds) {
+  const dmKey = store.getDmKey(userA, userB);
+  const sec = ALLOWED_DISAPPEARING_SECS.includes(Number(seconds)) ? Number(seconds) : 0;
+  if (mongoConnected) {
+    const doc = await SettingModel.findOne({ key: 'dm_disappearing_timers' }).lean();
+    const map = { ...(doc?.value || {}) };
+    if (sec > 0) map[dmKey] = sec;
+    else delete map[dmKey];
+    await SettingModel.findOneAndUpdate(
+      { key: 'dm_disappearing_timers' },
+      { $set: { key: 'dm_disappearing_timers', value: map } },
+      { upsert: true }
+    );
+    return sec;
+  }
+  const db = store.getDb();
+  if (!db.dmDisappearingTimers) db.dmDisappearingTimers = {};
+  if (sec > 0) db.dmDisappearingTimers[dmKey] = sec;
+  else delete db.dmDisappearingTimers[dmKey];
+  store.saveDb();
+  return sec;
+}
+
+// ── Message Emoji Reactions (toggle per user per emoji) ──
+async function toggleMessageReaction(scope, key, msgId, username, emoji) {
+  const cleanEmoji = String(emoji || '').trim().slice(0, 12);
+  if (!cleanEmoji || !msgId || !username) return null;
+  const msg = await findMessageById(scope, key, msgId);
+  if (!msg) return null;
+  const reactions = (msg.reactions && typeof msg.reactions === 'object') ? { ...msg.reactions } : {};
+  const users = new Set(Array.isArray(reactions[cleanEmoji]) ? reactions[cleanEmoji] : []);
+  if (users.has(username)) users.delete(username);
+  else users.add(username);
+  if (users.size > 0) reactions[cleanEmoji] = [...users];
+  else delete reactions[cleanEmoji];
+  return updateMessage(scope, key, msgId, { reactions });
+}
+
+// ── Purge Expired Disappearing Messages ──
+async function purgeExpiredMessages() {
+  const now = Date.now();
+  const expiredRoom = [];
+  const expiredDm = [];
+  if (mongoConnected) {
+    const rDocs = await RoomMessageModel.find({ expiresAt: { $ne: null, $lte: now } }, { id: 1, room: 1, fileObjectKey: 1 }).lean();
+    if (rDocs.length > 0) {
+      await RoomMessageModel.deleteMany({ id: { $in: rDocs.map((d) => d.id) } });
+      expiredRoom.push(...rDocs);
+    }
+    const dDocs = await DmMessageModel.find({ expiresAt: { $ne: null, $lte: now } }, { id: 1, dmKey: 1, sender: 1, recipient: 1, fileObjectKey: 1 }).lean();
+    if (dDocs.length > 0) {
+      await DmMessageModel.deleteMany({ id: { $in: dDocs.map((d) => d.id) } });
+      expiredDm.push(...dDocs);
+    }
+    return { expiredRoom, expiredDm };
+  }
+  const db = store.getDb();
+  let changed = false;
+  for (const [room, list] of Object.entries(db.roomHistory || {})) {
+    const keep = [];
+    for (const m of list) {
+      if (m.expiresAt && m.expiresAt <= now) {
+        expiredRoom.push({ id: m.id, room, fileObjectKey: m.fileObjectKey || null });
+        changed = true;
+      } else {
+        keep.push(m);
+      }
+    }
+    db.roomHistory[room] = keep;
+  }
+  for (const [dmKey, list] of Object.entries(db.dmHistory || {})) {
+    const keep = [];
+    for (const m of list) {
+      if (m.expiresAt && m.expiresAt <= now) {
+        expiredDm.push({ id: m.id, dmKey, sender: m.sender, recipient: m.recipient, fileObjectKey: m.fileObjectKey || null });
+        changed = true;
+      } else {
+        keep.push(m);
+      }
+    }
+    db.dmHistory[dmKey] = keep;
+  }
+  if (changed) store.saveDb();
+  return { expiredRoom, expiredDm };
+}
+
+// ── Scheduled Calls & Paid 1:1 Sessions ──
+async function createScheduledSession(data) {
+  const doc = {
+    id: data.id || `ses-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    title: String(data.title || 'Scheduled Call').slice(0, 100),
+    description: String(data.description || '').slice(0, 500),
+    host: data.host,
+    guest: data.guest || null,
+    isPublic: Boolean(data.isPublic),
+    startsAt: Number(data.startsAt) || Date.now() + 3600000,
+    durationMin: Math.max(5, Math.min(Number(data.durationMin) || 30, 480)),
+    priceInr: Math.max(0, Number(data.priceInr) || 0),
+    currency: 'INR',
+    joinCode: String(data.joinCode || Math.random().toString(36).slice(2, 10).toUpperCase()),
+    roomName: data.roomName || null,
+    status: 'scheduled',
+    paymentRequired: Number(data.priceInr) > 0,
+    paymentStatus: Number(data.priceInr) > 0 ? 'pending' : 'free',
+    razorpayOrderId: null,
+    razorpayPaymentId: null,
+    paidBy: null,
+    paidAt: null,
+    createdAt: Date.now(),
+  };
+  if (mongoConnected) {
+    const created = await ScheduledSessionModel.create(doc);
+    return created.toObject ? created.toObject() : created;
+  }
+  const db = store.getDb();
+  if (!Array.isArray(db.scheduledSessions)) db.scheduledSessions = [];
+  db.scheduledSessions.unshift(doc);
+  store.saveDb();
+  return doc;
+}
+
+async function getScheduledSession(id) {
+  if (!id) return null;
+  if (mongoConnected) return ScheduledSessionModel.findOne({ id }).lean();
+  const db = store.getDb();
+  return (db.scheduledSessions || []).find((s) => s.id === id) || null;
+}
+
+async function getScheduledSessionByCode(joinCode) {
+  const code = String(joinCode || '').trim().toUpperCase();
+  if (!code) return null;
+  if (mongoConnected) return ScheduledSessionModel.findOne({ joinCode: code }).lean();
+  const db = store.getDb();
+  return (db.scheduledSessions || []).find((s) => String(s.joinCode).toUpperCase() === code) || null;
+}
+
+async function listScheduledSessionsForUser(username, isAdmin = false) {
+  if (mongoConnected) {
+    const query = isAdmin
+      ? {}
+      : { $or: [{ host: username }, { guest: username }, { isPublic: true }, { paidBy: username }] };
+    return ScheduledSessionModel.find(query).sort({ startsAt: 1 }).limit(120).lean();
+  }
+  const db = store.getDb();
+  const all = Array.isArray(db.scheduledSessions) ? db.scheduledSessions : [];
+  const list = isAdmin
+    ? all
+    : all.filter((s) => s.host === username || s.guest === username || s.isPublic || s.paidBy === username);
+  return [...list].sort((a, b) => a.startsAt - b.startsAt).slice(0, 120);
+}
+
+async function updateScheduledSession(id, patch) {
+  if (mongoConnected) {
+    return ScheduledSessionModel.findOneAndUpdate({ id }, { $set: patch }, { returnDocument: 'after' }).lean();
+  }
+  const db = store.getDb();
+  if (!Array.isArray(db.scheduledSessions)) return null;
+  const idx = db.scheduledSessions.findIndex((s) => s.id === id);
+  if (idx === -1) return null;
+  db.scheduledSessions[idx] = { ...db.scheduledSessions[idx], ...patch };
+  store.saveDb();
+  return db.scheduledSessions[idx];
+}
+
+async function deleteScheduledSession(id) {
+  if (mongoConnected) {
+    await ScheduledSessionModel.deleteOne({ id });
+    return true;
+  }
+  const db = store.getDb();
+  if (!Array.isArray(db.scheduledSessions)) return false;
+  db.scheduledSessions = db.scheduledSessions.filter((s) => s.id !== id);
+  store.saveDb();
+  return true;
+}
+
 module.exports = {
   initDb,
   isMongoConnected,
@@ -1451,4 +1758,20 @@ module.exports = {
   createReport,
   listReports,
   updateReportStatus,
+  DEFAULT_BRANDING,
+  getBranding,
+  setBranding,
+  addPushSubscription,
+  removePushSubscription,
+  ALLOWED_DISAPPEARING_SECS,
+  getDmDisappearingSec,
+  setDmDisappearingSec,
+  toggleMessageReaction,
+  purgeExpiredMessages,
+  createScheduledSession,
+  getScheduledSession,
+  getScheduledSessionByCode,
+  listScheduledSessionsForUser,
+  updateScheduledSession,
+  deleteScheduledSession,
 };

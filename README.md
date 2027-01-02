@@ -143,6 +143,9 @@ CI=true npm run build --prefix frontend
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` / email API keys — For OTP verification, 2FA, and security alert emails
 - `GOOGLE_CLIENT_ID` — Enables Google Sign-In
 - `METERED_TURN_URL` or `TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL` — Relay server credentials for WebRTC calls on restrictive mobile networks
+- `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` — Enables Web Push notifications (generate with `npx web-push generate-vapid-keys`)
+- `R2_ENDPOINT` / `S3_ENDPOINT`, `R2_BUCKET` / `S3_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_REGION` — Offloads browser-encrypted photos, files, and voice notes to Cloudflare R2 or AWS S3 (falls back to DB storage when unset)
+- `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` — Enables paid 1:1 scheduled call checkout via Razorpay
 
 ---
 

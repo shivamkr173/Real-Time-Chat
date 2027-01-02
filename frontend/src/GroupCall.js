@@ -2303,8 +2303,8 @@ export function GroupCallOverlay({
                     </>
                   )}
                 </div>
-                <div className="gc-audio-add-wrap">
-                  {isActive && !isVideo && onRequestVideoUpgrade && (
+                {isActive && !isVideo && onRequestVideoUpgrade && (
+                  <div className="gc-audio-add-wrap">
                     <button
                       type="button"
                       className={`gc-audio-add-btn gc-upgrade-video-btn ${videoUpgradePending ? 'pending' : ''}`}
@@ -2315,16 +2315,8 @@ export function GroupCallOverlay({
                       <CamIcon off={false} />
                       <span>{videoUpgradePending ? 'Waiting for reply…' : 'Switch to Video'}</span>
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="gc-audio-add-btn"
-                    onClick={() => setShowAddModal(true)}
-                  >
-                    <AddPersonIcon />
-                    <span>Add Friend to Call</span>
-                  </button>
-                </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2401,9 +2393,6 @@ export function GroupCallOverlay({
                       </svg>
                     </button>
                   )}
-                  <button className="gc-ctrl add" onClick={() => setShowAddModal(true)} title="Add friend to this call">
-                    <AddPersonIcon />
-                  </button>
                   <button className="gc-ctrl chat" onClick={() => setMinimized(true)} title="Minimise & Chat">
                     <ChatBubbleIcon />
                   </button>
